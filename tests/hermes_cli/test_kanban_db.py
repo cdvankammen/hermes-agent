@@ -1777,3 +1777,147 @@ def test_create_task_depth_guard_idempotent_retry_bypasses(kanban_home, monkeypa
             idempotency_key="depth-test-key",
         )
         assert result == c2
+
+
+def test_create_task_depth_guard_default_cap_applies_when_config_absent(
+    kanban_home, monkeypatch
+):
+    """No kanban.max_depth in config -> DEFAULT_MAX_DEPTH (5) applies.
+
+    The chain may grow to exactly depth 5 (root + 4 descendants); a
+    depth-6 child is rejected with an error naming the default limit,
+    and the rejected create writes nothing.
+    """
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: {})
+    with kb.connect() as conn:
+        prev: str = ""
+        created = []
+        for i in range(5):  # depths 1..5 — exactly at the default cap
+            prev = kb.create_task(
+                conn, title=f"t{i}", assignee="ops",
+                parents=[prev] if prev else [],
+            )
+            created.append(prev)
+        before = [t.id for t in kb.list_tasks(conn, limit=100)]
+        assert len(created) == 5
+        with pytest.raises(ValueError, match="depth 6.*max_depth is 5"):
+            kb.create_task(conn, title="too deep", assignee="ops", parents=[prev])
+        after = [t.id for t in kb.list_tasks(conn, limit=100)]
+        assert after == before  # rejected create wrote nothing
+
+
+def test_create_task_depth_guard_custom_cap_10_respected(
+    kanban_home, monkeypatch
+):
+    """A custom kanban.max_depth of 10 is respected by the create path.
+
+    The chain may grow to exactly depth 10; a depth-11 child is rejected
+    naming the configured limit (10), with no partial write.
+    """
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 10}},
+    )
+    with kb.connect() as conn:
+        prev: str = ""
+        for i in range(10):  # depths 1..10 — exactly at the custom cap
+            prev = kb.create_task(
+                conn, title=f"deep{i}", assignee="ops",
+                parents=[prev] if prev else [],
+            )
+        before = [t.id for t in kb.list_tasks(conn, limit=100)]
+        with pytest.raises(ValueError, match="depth 11.*max_depth is 10"):
+            kb.create_task(conn, title="too deep", assignee="ops", parents=[prev])
+        after = [t.id for t in kb.list_tasks(conn, limit=100)]
+        assert after == before  # rejected create wrote nothing
+
+
+def test_create_task_depth_guard_existing_deep_tree_unaffected(
+    kanban_home, monkeypatch
+):
+    """Trees deeper than the current cap are not altered or rejected.
+
+    Build a depth-10 chain under a permissive cap, then lower the cap:
+    existing tasks stay readable and unmutated (depth computation intact),
+    legitimate creates within the cap still succeed, and only NEW creates
+    beyond the lowered cap are rejected.
+    """
+    from hermes_cli import config as cfg_mod
+
+    deep_ids: list[str] = []
+    with kb.connect() as conn:
+        monkeypatch.setattr(
+            cfg_mod, "load_config_readonly",
+            lambda: {"kanban": {"max_depth": 10}},
+        )
+        prev: str = ""
+        for i in range(10):
+            prev = kb.create_task(
+                conn, title=f"n{i}", assignee="ops",
+                parents=[prev] if prev else [],
+            )
+            deep_ids.append(prev)
+
+        # Simulate an operator lowering the cap after the tree exists.
+        monkeypatch.setattr(
+            cfg_mod, "load_config_readonly",
+            lambda: {"kanban": {"max_depth": 3}},
+        )
+
+        # Existing deep tasks are untouched and still resolvable.
+        tasks = {t.id: t for t in kb.list_tasks(conn, limit=100)}
+        assert set(tasks) == set(deep_ids)
+        assert [tasks[t].title for t in deep_ids] == [f"n{i}" for i in range(10)]
+        # Depth walk over the pre-existing tree is unchanged (root = 1).
+        assert kb._task_depth(conn, deep_ids[0]) == 1
+        assert kb._task_depth(conn, deep_ids[-1]) == 10
+
+        # Legitimate creates within the lowered cap still succeed:
+        # a child of the depth-2 node lands at depth 3 == cap.
+        assert tasks[deep_ids[1]].title == "n1"
+        new_ok = kb.create_task(
+            conn, title="ok at cap", assignee="ops", parents=[deep_ids[1]]
+        )
+        assert kb._task_depth(conn, new_ok) == 3
+        # Roots remain always allowed.
+        kb.create_task(conn, title="fresh root", assignee="ops")
+
+        # Only a NEW create beyond the lowered cap is rejected, naming 3.
+        before = [t.id for t in kb.list_tasks(conn, limit=100)]
+        with pytest.raises(ValueError, match="depth 5.*max_depth is 3"):
+            kb.create_task(
+                conn, title="too deep now", assignee="ops", parents=[deep_ids[3]]
+            )
+        after = [t.id for t in kb.list_tasks(conn, limit=100)]
+        assert after == before
+        # The original tree is still intact after the rejected attempt.
+        assert [t.title for t in kb.list_tasks(conn, limit=100)
+                if t.id in deep_ids] == [f"n{i}" for i in range(10)]
+
+
+def test_kanban_max_depth_config_resolution(monkeypatch):
+    """_kanban_max_depth resolves config into an effective integer cap.
+
+    Missing/empty config falls back to the default (5); non-integer values
+    fall back too; values below MIN_MAX_DEPTH (3) are clamped; valid custom
+    values pass through unchanged.
+    """
+    from hermes_cli import config as cfg_mod
+
+    cases = [
+        (None, kb.DEFAULT_MAX_DEPTH),          # config read failure
+        ({}, kb.DEFAULT_MAX_DEPTH),            # no kanban section
+        ({"kanban": {}}, kb.DEFAULT_MAX_DEPTH),  # no max_depth key
+        ({"kanban": {"max_depth": "banana"}}, kb.DEFAULT_MAX_DEPTH),  # non-int
+        ({"kanban": {"max_depth": 1}}, kb.MIN_MAX_DEPTH),  # clamped up
+        ({"kanban": {"max_depth": 2}}, kb.MIN_MAX_DEPTH),  # clamped up
+        ({"kanban": {"max_depth": 3}}, 3),     # at the floor, passthrough
+        ({"kanban": {"max_depth": 10}}, 10),   # custom, passthrough
+    ]
+    for config, expected in cases:
+        monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: config)
+        assert kb._kanban_max_depth() == expected, f"config={config!r}"

@@ -251,6 +251,31 @@ def test_cli_create_default_cap_when_config_absent(kanban_home, capsys):
     assert "kanban.max_depth is 5" in captured.err
 
 
+def test_cli_create_custom_cap_10_respected(kanban_home, monkeypatch, capsys):
+    """A custom kanban.max_depth of 10 is honored end-to-end: a chain of
+    exactly 10 succeeds, and the CLI rejects depth 11 with a non-zero exit
+    and an error naming the configured limit."""
+    _set_kanban_config(monkeypatch, {"kanban": {"max_depth": 10}})
+    with kb.connect_closing() as conn:
+        prev: str = ""
+        for i in range(10):  # depths 1..10 — exactly at the custom cap
+            prev = kb.create_task(
+                conn, title=f"t{i}", parents=[prev] if prev else []
+            )
+        before = [t.id for t in kb.list_tasks(conn, limit=100)]
+
+    rc = _create_via_cli(kanban_home, "depth eleven", "--parent", prev, "--assignee", "ops")
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "kanban: cannot create child at depth 11" in captured.err
+    assert "kanban.max_depth is 10" in captured.err
+    assert not captured.out
+    with kb.connect_closing() as conn:
+        after = [t.id for t in kb.list_tasks(conn, limit=100)]
+    assert after == before  # rejected create wrote nothing
+
+
 def test_cli_create_help_mentions_depth_cap():
     """`kanban create --help` documents the cap so usage text does not
     contradict the enforced behavior."""
