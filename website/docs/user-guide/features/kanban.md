@@ -797,6 +797,10 @@ All commands are also available as a slash command in the interactive CLI and in
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
 | `kanban.max_depth` | `5` | Maximum task-tree depth for new creates. Root tasks are depth 1; a child sits at `max(parent depths) + 1`. Creates that would exceed the cap are rejected with an error naming the limit (e.g. `cannot create child at depth 6: kanban.max_depth is 5`). Applies to both `kanban_create` and triage decomposition. Values below 3 are silently clamped to 3 so a typo can't block all task creation. Existing trees are never migrated — the guard applies only to new creates. Linking already-existing tasks via `kanban_link` is exempt by design (it is an edge operation, not a create). |
 
+**When to raise `kanban.max_depth`.** The default of 5 covers the common shape (a root task plus four levels of descendants). Legitimate deep graphs — milestone-gate chains where each card's completion spawns the next gate, long research pipelines, multi-stage decompositions — can blow past that quickly. For those, raise the cap in `config.yaml` (e.g. `max_depth: 8`). Because the guard is create-path only, raising it never migrates or rewrites existing trees; it only widens the window for future creates.
+
+**CLI behavior.** `hermes kanban create --parent …` surfaces a cap violation as a clear stderr message with a non-zero exit — e.g. `kanban: cannot create child at depth 6: kanban.max_depth is 5` — and exits 1 without writing the task or any partial tree. `hermes kanban create --help` documents the cap on the `--parent` flag (`child nesting depth is capped by the kanban.max_depth config`).
+
 ```yaml
 kanban:
   max_in_progress: 2
