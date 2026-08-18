@@ -39,8 +39,6 @@ _STATUS_ICONS = {
     "scheduled":"⏱",
     "blocked":  "⊘",
     "done":     "✓",
-    "failed":   "✗",
-    "cancelled": "✕",
     "archived": "—",
 }
 
@@ -83,10 +81,6 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "session_id": t.session_id,
         "workflow_template_id": t.workflow_template_id,
         "current_step_key": t.current_step_key,
-        # Reason for a terminal failed/cancelled transition; on cascade-
-        # cancelled dependents reads 'parent failed'/'parent cancelled'
-        # (EP8-05-GAP). NULL unless terminally failed/cancelled.
-        "cancel_reason": t.cancel_reason,
     }
 
 
@@ -356,18 +350,6 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_create.add_argument("--priority", type=int, default=0, help="Priority tiebreaker")
     p_create.add_argument("--triage", action="store_true",
                           help="Park in triage — a specifier will flesh out the spec and promote to todo")
-    p_create.add_argument(
-        "--scheduled-at",
-        default=None,
-        metavar="ISO_TIMESTAMP",
-        help=(
-            "Park the new card directly in `scheduled` status with an "
-            "absolute wall-clock time gate: the dispatcher auto-promotes "
-            "it to ready (or todo while parents remain open) once now >= "
-            "the timestamp. ISO-8601, e.g. 2026-08-20T09:00:00 (naive "
-            "interpreted as UTC; 'Z' and ±HH:MM offsets accepted)."
-        ),
-    )
     p_create.add_argument("--idempotency-key", default=None,
                           help="Dedup key. If a non-archived task with this key exists, "
                                "its id is returned instead of creating a duplicate.")
@@ -665,17 +647,6 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_schedule.add_argument("reason", nargs="*", help="Reason/timing note (also appended as a comment)")
     p_schedule.add_argument("--ids", nargs="+", default=None,
                             help="Additional task ids to schedule with the same reason (bulk mode)")
-    p_schedule.add_argument(
-        "--at",
-        default=None,
-        metavar="ISO_TIMESTAMP",
-        help=(
-            "Arm an absolute wall-clock time gate: the card auto-promotes to "
-            "ready (or todo while parents remain open) once now >= the "
-            "timestamp. ISO-8601, e.g. 2026-08-20T09:00:00 (naive interpreted "
-            "as UTC; 'Z' and ±HH:MM offsets accepted)."
-        ),
-    )
 
     p_unblock = sub.add_parser(
         "unblock",
@@ -774,19 +745,6 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         nargs="+",
         default=None,
         help="Permanently delete already-archived task ids from the board",
-    )
-
-    # --- cancel ---
-    p_cancel = sub.add_parser(
-        "cancel",
-        help="Terminate a task as cancelled and cascade-cancel its todo dependents",
-    )
-    p_cancel.add_argument("task_id", help="Task id to cancel")
-    p_cancel.add_argument(
-        "--reason", default=None, help="Human-facing reason (default: 'cancelled')"
-    )
-    p_cancel.add_argument(
-        "--json", action="store_true", help="Emit machine-readable JSON result"
     )
 
     # --- tail ---
@@ -1181,7 +1139,6 @@ def kanban_command(args: argparse.Namespace) -> int:
             "reopen-review":  _cmd_reopen_review,
             "promote":  _cmd_promote,
             "archive":  _cmd_archive,
-            "cancel":   _cmd_cancel,
             "tail":     _cmd_tail,
             "dispatch": _cmd_dispatch,
             "daemon":   _cmd_daemon,
@@ -1247,7 +1204,6 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "unblock",
     "promote",
     "archive",
-    "cancel",
     "dispatch",
     "daemon",
     "repair",
@@ -1610,14 +1566,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    scheduled_at_raw = getattr(args, "scheduled_at", None)
-    scheduled_at = None
-    if scheduled_at_raw is not None:
-        try:
-            scheduled_at = kb.parse_scheduled_at(scheduled_at_raw)
-        except ValueError as exc:
-            print(f"kanban: --scheduled-at: {exc}", file=sys.stderr)
-            return 2
     try:
         with kb.connect_closing() as conn:
             task_id = kb.create_task(
@@ -1643,7 +1591,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 goal_mode=bool(getattr(args, "goal_mode", False)),
                 goal_max_turns=getattr(args, "goal_max_turns", None),
                 initial_status=getattr(args, "initial_status", "running"),
-                scheduled_at=scheduled_at,
             )
             task = kb.get_task(conn, task_id)
     except ValueError as exc:
@@ -2438,14 +2385,6 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
     reason = " ".join(args.reason).strip() if args.reason else None
-    at = getattr(args, "at", None)
-    scheduled_at = None
-    if at is not None:
-        try:
-            scheduled_at = kb.parse_scheduled_at(at)
-        except ValueError as exc:
-            print(f"kanban schedule: {exc}", file=sys.stderr)
-            return 1
     author = _profile_author()
     ids = [args.task_id] + list(getattr(args, "ids", None) or [])
     failed: list[str] = []
@@ -2457,16 +2396,12 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 conn,
                 tid,
                 reason=reason,
-                scheduled_at=scheduled_at,
                 expected_run_id=_worker_run_id_for(tid),
             ):
                 failed.append(tid)
                 print(f"cannot schedule {tid}", file=sys.stderr)
             else:
-                suffix = f": {reason}" if reason else ""
-                if scheduled_at is not None:
-                    suffix += f" (at {at})"
-                print(f"Scheduled {tid}{suffix}")
+                print(f"Scheduled {tid}" + (f": {reason}" if reason else ""))
     return 0 if not failed else 1
 
 
@@ -2673,45 +2608,6 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             else:
                 print(f"Archived {tid}")
     return 0 if not failed else 1
-
-
-def _cmd_cancel(args: argparse.Namespace) -> int:
-    """``hermes kanban cancel <id> [--reason ...]`` — terminal transition.
-
-    Transitions the task to ``cancelled`` and cascade-cancels its direct
-    ``todo`` dependents with reason 'parent cancelled' (EP8-05-GAP).
-    Children are never archived — the cascade is a visible status +
-    reason only, preserving the audit trail (EP7-15).
-    """
-    actor = _profile_author()
-    with kb.connect_closing() as conn:
-        cascaded = kb.cancel_task(
-            conn, args.task_id, actor=actor, reason=args.reason
-        )
-        task = kb.get_task(conn, args.task_id)
-        if task is None:
-            print(f"cannot cancel {args.task_id}: no such task", file=sys.stderr)
-            return 1
-        if getattr(args, "json", False):
-            print(json.dumps({
-                "task_id": args.task_id,
-                "status": task.status,
-                "cancel_reason": task.cancel_reason,
-                "cascaded": cascaded,
-            }))
-        else:
-            if task.status != "cancelled":
-                print(
-                    f"cannot cancel {args.task_id}: already {task.status}",
-                    file=sys.stderr,
-                )
-                return 1
-            print(f"Cancelled {args.task_id}" + (
-                f" ({task.cancel_reason})" if task.cancel_reason else ""
-            ))
-            for child_id in cascaded:
-                print(f"  cascaded {child_id} → cancelled (parent cancelled)")
-    return 0
 
 
 def _cmd_tail(args: argparse.Namespace) -> int:
@@ -3462,12 +3358,12 @@ Common subcommands:
   `list` (alias `ls`)   List tasks on the current board
   `show <id>`           Task details + comments + events
   `stats`               Per-status / per-assignee counts
-  `create <title>…`     Create a task (auto-subscribes you to events); `--scheduled-at ISO` parks it in `scheduled` with a time gate
+  `create <title>…`     Create a task (auto-subscribes you to events)
   `comment <id> <msg>`  Append a comment
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason] [--at ISO]` parks time-delay work (optionally time-gated); `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts
