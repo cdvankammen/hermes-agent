@@ -179,3 +179,83 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# kanban_create CLI: kanban.max_depth cap surfacing
+# ---------------------------------------------------------------------------
+
+
+def _set_kanban_config(monkeypatch, config: dict) -> None:
+    """Point load_config_readonly at a canned config dict (the depth guard
+    reads it via a local import, so patching the module attribute works)."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: config)
+
+
+def test_cli_create_reports_depth_cap_on_stderr(kanban_home, monkeypatch, capsys):
+    """CLI create beyond kanban.max_depth fails: stderr names the limit,
+    exit code is non-zero, and no task is created."""
+    _set_kanban_config(monkeypatch, {"kanban": {"max_depth": 3}})
+    with kb.connect_closing() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(conn, title="c2", assignee="ops", parents=[c1])
+        before = [t.id for t in kb.list_tasks(conn, limit=100)]
+
+    rc = _create_via_cli(kanban_home, "too deep", "--parent", c2, "--assignee", "ops")
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "kanban: cannot create child at depth 4" in captured.err
+    assert "kanban.max_depth is 3" in captured.err
+    assert not captured.out
+    with kb.connect_closing() as conn:
+        after = [t.id for t in kb.list_tasks(conn, limit=100)]
+    assert after == before  # rejected create wrote nothing
+
+
+def test_cli_create_within_cap_still_succeeds(kanban_home, monkeypatch, capsys):
+    """A normal CLI create (within the cap) still succeeds with exit 0."""
+    _set_kanban_config(monkeypatch, {"kanban": {"max_depth": 3}})
+    with kb.connect_closing() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+
+    rc = _create_via_cli(kanban_home, "within cap", "--parent", c1, "--assignee", "ops")
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Created " in captured.out
+    assert "cannot create child" not in captured.out
+    assert "cannot create child" not in captured.err
+    with kb.connect_closing() as conn:
+        ids = [t.id for t in kb.list_tasks(conn, limit=100)]
+    assert len(ids) == 3  # root, c1, the new within-cap child
+
+
+def test_cli_create_default_cap_when_config_absent(kanban_home, capsys):
+    """No kanban.max_depth config -> the default cap (5) applies, so a
+    depth-6 child created via the CLI fails naming 5."""
+    with kb.connect_closing() as conn:
+        prev: str = ""
+        for i in range(5):  # depths 1..5 — exactly at the default cap
+            prev = kb.create_task(
+                conn, title=f"t{i}", parents=[prev] if prev else []
+            )
+
+    rc = _create_via_cli(kanban_home, "depth six", "--parent", prev, "--assignee", "ops")
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "cannot create child at depth 6" in captured.err
+    assert "kanban.max_depth is 5" in captured.err
+
+
+def test_cli_create_help_mentions_depth_cap():
+    """`kanban create --help` documents the cap so usage text does not
+    contradict the enforced behavior."""
+    help_text = kc.run_slash("create -h")
+    assert "kanban.max_depth" in help_text
+    assert "default 5" in help_text
+
+
