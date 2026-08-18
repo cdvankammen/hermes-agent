@@ -2542,6 +2542,15 @@ DEFAULT_CONFIG = {
         # same task/profile (spawn_failed, timed_out, or crashed). Reassignment
         # resets the streak for the new profile.
         "failure_limit": 2,
+        # Maximum tree depth for task creation. Root tasks are depth 1;
+        # a child sits at max(parent_depths) + 1. Creates that would
+        # exceed this cap are rejected with a ValueError naming the
+        # limit. Applies to both kanban_create and decompose_triage_task.
+        # Minimum effective value is 3 (values below are silently clamped
+        # so a typo can't block all task creation). Default 5 covers most
+        # legitimate decomposition graphs; raise for milestone-gated
+        # pipelines that need deeper nesting.
+        "max_depth": 5,
         # Worker stdout/stderr logs rotate at spawn time. Defaults preserve
         # the historical 2 MiB + one-backup behavior; long-running workers can
         # raise these to keep more early failure evidence.

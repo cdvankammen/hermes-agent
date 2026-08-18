@@ -88,5 +88,101 @@ def test_decompose_records_audit_comment_and_event(kanban_home):
     assert any(ev.kind == "decomposed" for ev in events)
 
 
+def test_decompose_depth_guard_rejects_over_cap(kanban_home, monkeypatch):
+    """decompose_triage_task rejects children that would exceed max_depth."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 3}},
+    )
+    with kb.connect() as conn:
+        # Build a chain: root -> c1 -> c2 (c2 is at depth 3).
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(conn, title="c2", assignee="ops", parents=[c1])
+        # Now put c2 into triage so we can try to decompose it.
+        conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (c2,))
+
+    # Decomposing c2 (depth 3) would create children at depth 4 > cap 3.
+    children = [{"title": "sub", "assignee": "ops", "parents": []}]
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="depth 4.*max_depth is 3"):
+            kb.decompose_triage_task(
+                conn, c2,
+                root_assignee="ops",
+                children=children,
+                author="decomposer",
+            )
+
+
+def test_decompose_depth_guard_allows_within_cap(kanban_home, monkeypatch):
+    """decompose_triage_task succeeds when children stay within max_depth."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 5}},
+    )
+    with kb.connect() as conn:
+        tid = _create_triage(conn, title="shallow root")
+
+    children = [
+        {"title": "a", "assignee": "ops", "parents": []},
+        {"title": "b", "assignee": "ops", "parents": [0]},
+    ]
+    with kb.connect() as conn:
+        child_ids = kb.decompose_triage_task(
+            conn, tid,
+            root_assignee="ops",
+            children=children,
+            author="decomposer",
+        )
+    assert child_ids is not None
+    assert len(child_ids) == 2
+
+
+def test_decompose_depth_guard_rejects_out_of_order_sibling_parents(kanban_home, monkeypatch):
+    """Sibling parents declared at a LATER index must not under-count depth.
+
+    Regression for the list-order depth pass: a child whose parent index
+    appears later in the children array used to read a stale zero and
+    slip a tree past kanban.max_depth. Depths are now resolved via
+    memoized DFS, so this graph must be rejected identically to the
+    in-order declaration of the same graph.
+    """
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 5}},
+    )
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(conn, title="c2", assignee="ops", parents=[c1])
+        # c2 is at depth 3; decompose it.
+        conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (c2,))
+
+    # 4-deep sibling chain declared with parents AFTER their children:
+    # n0 <- n1 <- n2 <- n3 <- n4. Deepest child sits at sibling depth 4,
+    # i.e. 3 + 4 + 1 = 8 > cap 5 — must be rejected.
+    children = [
+        {"title": "n0", "assignee": "ops", "parents": [1]},
+        {"title": "n1", "assignee": "ops", "parents": [2]},
+        {"title": "n2", "assignee": "ops", "parents": [3]},
+        {"title": "n3", "assignee": "ops", "parents": [4]},
+        {"title": "n4", "assignee": "ops", "parents": []},
+    ]
+    with kb.connect() as conn:
+        with pytest.raises(ValueError, match="depth 8.*max_depth is 5"):
+            kb.decompose_triage_task(
+                conn, c2,
+                root_assignee="ops",
+                children=children,
+                author="decomposer",
+            )
+
+
 
 

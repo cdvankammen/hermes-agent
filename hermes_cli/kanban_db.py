@@ -3155,6 +3155,87 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+# ---------------------------------------------------------------------------
+# Tree-depth guard (kanban.max_depth)
+# ---------------------------------------------------------------------------
+
+# Depth of a root task (no parents) in the parent/child dependency tree.
+# Children sit one level deeper than their deepest parent.  Root depth is
+# 1 (NOT 0) so the error message ``cannot create child at depth N``
+# names the number of tasks in the chain (root + N-1 descendants).
+ROOT_DEPTH = 1
+
+# Default for ``kanban.max_depth``: chains up to 5 tasks (root + 4
+# descendants) by default.  Operators may raise it for legitimate deep
+# graphs (milestone gates, long research pipelines).
+DEFAULT_MAX_DEPTH = 5
+
+# Floor for ``kanban.max_depth``.  Values below this are silently
+# clamped rather than failing — prevents a broken config from blocking
+# all creates.
+MIN_MAX_DEPTH = 3
+
+
+def _kanban_max_depth() -> int:
+    """Effective ``kanban.max_depth`` (from config), clamped >= 3.
+
+    Non-integer or missing config values fall back to ``DEFAULT_MAX_DEPTH``
+    so that a typo never blocks all creates.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (
+            (load_config_readonly() or {})
+            .get("kanban", {})
+            .get("max_depth", DEFAULT_MAX_DEPTH)
+        )
+        value = int(raw)
+    except Exception:
+        return DEFAULT_MAX_DEPTH
+    return value if value >= MIN_MAX_DEPTH else MIN_MAX_DEPTH
+
+
+def _task_depth(conn: sqlite3.Connection, task_id: str) -> int:
+    """Depth of an existing task in the dependency tree (root = 1).
+
+    Walks ``task_links`` upward from ``task_id``.  A task with no parents
+    is depth 1; a child is ``max(parent depths) + 1``.
+
+    Cycle-safe (defensive — the linker rejects cycles, but a corrupt DB
+    must not hang the create path): re-entering a node on the current
+    walk branch truncates that branch at root depth.
+    """
+    memo: dict[str, int] = {}
+    visiting: set[str] = set()
+
+    def _depth_of(tid: str) -> int:
+        cached = memo.get(tid)
+        if cached is not None:
+            return cached
+        if tid in visiting:
+            # Defensive: truncate cycle at root depth so walk terminates.
+            return ROOT_DEPTH
+        visiting.add(tid)
+        try:
+            rows = conn.execute(
+                "SELECT parent_id FROM task_links WHERE child_id = ?",
+                (tid,),
+            ).fetchall()
+            if not rows:
+                memo[tid] = ROOT_DEPTH
+            else:
+                deepest = max(
+                    (_depth_of(r["parent_id"]) for r in rows if r["parent_id"] != tid),
+                    default=0,
+                )
+                memo[tid] = deepest + 1
+        finally:
+            visiting.discard(tid)
+        return memo[tid]
+
+    return _depth_of(task_id)
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -3407,6 +3488,20 @@ def create_task(
         ).fetchone()
         if row:
             return row["id"]
+
+    # Tree-depth guard (kanban.max_depth): a new child must not exceed the
+    # configured cap. Root tasks (no parents) are depth 1; a child sits at
+    # ``max(parent depths) + 1``.  All create paths (tool, CLI, swarm
+    # builder) funnel through create_task, so this single check prevents
+    # bypasses.  Idempotent re-creates skip the guard (no new node added).
+    if parents:
+        max_depth = _kanban_max_depth()
+        new_depth = max(_task_depth(conn, p) for p in parents) + 1
+        if new_depth > max_depth:
+            raise ValueError(
+                f"cannot create child at depth {new_depth}: "
+                f"kanban.max_depth is {max_depth}"
+            )
 
     now = int(time.time())
 
@@ -3827,6 +3922,12 @@ def set_reasoning_effort(
 # ---------------------------------------------------------------------------
 
 def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+    # Deliberately NOT subject to the kanban.max_depth tree-depth guard:
+    # linking is an edge operation on already-existing tasks (adoption,
+    # re-parenting), not a create path, so re-linking an existing task
+    # under a deep node is allowed. The depth guard covers every path
+    # that CREATES a task node (create_task and decompose_triage_task;
+    # see kanban.max_depth docs).
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
     with write_txn(conn):
@@ -7385,6 +7486,43 @@ def decompose_triage_task(
         # override with its own 'workspace_kind' / 'workspace_path'.
         root_ws_kind = root_row["workspace_kind"] or "scratch"
         root_ws_path = root_row["workspace_path"]
+
+        # Tree-depth guard: compute the depth of each child within the
+        # sibling graph (parents are indices into the children list),
+        # then check that root_depth + max(child depths) <= max_depth.
+        # This prevents decompose from creating excessively deep trees.
+        # Depths are resolved with a memoized DFS rather than a list-order
+        # pass so a declaration that references a parent listed LATER in
+        # the children array is still measured at its true chain depth.
+        # (The Kahn cycle check above guarantees the sibling graph is
+        # acyclic, so the recursion always terminates.)
+        max_depth = _kanban_max_depth()
+        root_depth = _task_depth(conn, task_id)
+        child_depths: list[int] = [-1] * len(children)
+
+        def _sibling_depth(idx: int) -> int:
+            cached = child_depths[idx]
+            if cached >= 0:
+                return cached
+            sibling_parents = children[idx].get("parents") or []
+            if sibling_parents:
+                depth = max(_sibling_depth(p) for p in sibling_parents) + 1
+            else:
+                depth = 0
+            child_depths[idx] = depth
+            return depth
+
+        for idx in range(len(children)):
+            _sibling_depth(idx)
+
+        for idx, child in enumerate(children):
+            max_child_depth = root_depth + child_depths[idx] + 1
+            if max_child_depth > max_depth:
+                raise ValueError(
+                    f"cannot decompose: child '{child.get('title', idx)}' "
+                    f"would be at depth {max_child_depth}, "
+                    f"kanban.max_depth is {max_depth}"
+                )
 
         # Create children. Status is 'todo' regardless of parents — we
         # link them under the root AFTER creation so the dispatcher

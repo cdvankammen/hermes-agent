@@ -795,12 +795,14 @@ All commands are also available as a slash command in the interactive CLI and in
 | `kanban.max_in_progress_per_profile` | unset (unlimited) | Per-profile variant of `max_in_progress` — caps how many tasks any single assignee profile may run concurrently. Useful when one profile is slow or rate-limited but others should keep flowing. Applies alongside the board-wide `max_in_progress`; both must allow a spawn for it to proceed. |
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
+| `kanban.max_depth` | `5` | Maximum task-tree depth for new creates. Root tasks are depth 1; a child sits at `max(parent depths) + 1`. Creates that would exceed the cap are rejected with an error naming the limit (e.g. `cannot create child at depth 6: kanban.max_depth is 5`). Applies to both `kanban_create` and triage decomposition. Values below 3 are silently clamped to 3 so a typo can't block all task creation. Existing trees are never migrated — the guard applies only to new creates. Linking already-existing tasks via `kanban_link` is exempt by design (it is an edge operation, not a create). |
 
 ```yaml
 kanban:
   max_in_progress: 2
   auto_promote_children: false
   default_workdir: ~/work/active-project
+  max_depth: 5
 ```
 
 ### Scheduled task starts (`scheduled_at`)

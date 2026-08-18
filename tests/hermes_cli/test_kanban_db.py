@@ -1614,3 +1614,409 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+# ---------------------------------------------------------------------------
+# create_task initial_status: triage routing (t_7b3b12fc)
+# ---------------------------------------------------------------------------
+
+
+def test_create_task_initial_status_triage_parks_in_triage(kanban_home):
+    """initial_status='triage' parks the card in the triage column,
+    matching CLI `hermes kanban create --triage`."""
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="triage me",
+            assignee="specifier",
+            initial_status="triage",
+        )
+        assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_create_task_initial_status_triage_matches_triage_flag(kanban_home):
+    """initial_status='triage' must take the exact same code path as the
+    legacy triage=True flag, including parent-id validation."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="a")
+        via_flag = kb.create_task(
+            conn, title="flag", assignee="b", triage=True, parents=(parent,)
+        )
+        via_status = kb.create_task(
+            conn,
+            title="status",
+            assignee="b",
+            initial_status="triage",
+            parents=(parent,),
+        )
+        assert kb.get_task(conn, via_flag).status == "triage"
+        assert kb.get_task(conn, via_status).status == "triage"
+        # Triage mode validates parent ids exactly like triage=True.
+        with pytest.raises(ValueError, match="unknown parent task"):
+            kb.create_task(
+                conn,
+                title="dangling",
+                assignee="b",
+                initial_status="triage",
+                parents=("t_does_not_exist",),
+            )
+
+
+def test_create_task_initial_status_blocked_running_preserved(kanban_home):
+    """blocked/running semantics must be untouched by the triage addition."""
+    with kb.connect() as conn:
+        blocked = kb.create_task(
+            conn, title="blocked", assignee="a", initial_status="blocked"
+        )
+        normal = kb.create_task(conn, title="normal", assignee="a")
+        assert kb.get_task(conn, blocked).status == "blocked"
+        assert kb.get_task(conn, normal).status == "ready"
+        with pytest.raises(ValueError, match="initial_status must be one of"):
+            kb.create_task(
+                conn, title="bogus", assignee="a", initial_status="bogus"
+            )
+
+
+# ---------------------------------------------------------------------------
+# terminate_task / cancel_task — EP8-05-GAP cascade-cancel lifecycle rule
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_task_transitions_parent_and_cascades_todo_children(kanban_home):
+    """Parent cancelled -> direct todo dependents become cancelled with
+    reason 'parent cancelled'; nothing is archived (EP7-15 permanence)."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child1 = kb.create_task(conn, title="child1", parents=(parent,))
+        child2 = kb.create_task(conn, title="child2", parents=(parent,))
+        assert kb.get_task(conn, child1).status == "todo"
+        assert kb.get_task(conn, child2).status == "todo"
+
+        cascaded = kb.cancel_task(conn, parent, actor="operator", reason="superseded")
+
+        assert sorted(cascaded) == sorted([child1, child2])
+        p = kb.get_task(conn, parent)
+        assert p.status == "cancelled"
+        assert p.cancel_reason == "superseded"
+        assert p.completed_at is not None
+        for cid in (child1, child2):
+            c = kb.get_task(conn, cid)
+            assert c.status == "cancelled", f"{cid} should be cascade-cancelled"
+            assert c.cancel_reason == "parent cancelled"
+            assert c.status != "archived", "cascade must never archive children"
+
+
+def test_terminate_task_failed_cascades_parent_failed_reason(kanban_home):
+    """Parent failed terminally -> children get reason 'parent failed'."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child", parents=(parent,))
+        cascaded = kb.terminate_task(
+            conn, parent, status="failed", actor="dispatcher", reason="crash loop"
+        )
+        assert cascaded == [child]
+        assert kb.get_task(conn, parent).status == "failed"
+        assert kb.get_task(conn, parent).cancel_reason == "crash loop"
+        c = kb.get_task(conn, child)
+        assert c.status == "cancelled"
+        assert c.cancel_reason == "parent failed"
+        assert c.status != "archived"
+
+
+def test_terminate_task_defaults_reason_to_status(kanban_home):
+    """Omitting reason stores the status name on the parent."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        kb.cancel_task(conn, parent, actor="operator")
+        assert kb.get_task(conn, parent).cancel_reason == "cancelled"
+
+
+def test_cascade_skips_non_todo_dependents(kanban_home):
+    """Only dependents parked in todo are cascaded; running/done/blocked/
+    archived children are left untouched."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        # Children of a pending parent start in 'todo', so build the
+        # non-todo dependents WITHOUT parent gating first, reach the
+        # desired status, then link them under the parent.
+        running = kb.create_task(conn, title="running-child")
+        kb.claim_task(conn, running, claimer="worker:1")
+        kb.link_tasks(conn, parent, running)
+        done_child = kb.create_task(conn, title="done-child")
+        kb.complete_task(conn, done_child)
+        kb.link_tasks(conn, parent, done_child)
+        blocked_child = kb.create_task(conn, title="blocked-child")
+        kb.block_task(conn, blocked_child, reason="waiting on human")
+        kb.link_tasks(conn, parent, blocked_child)
+
+        cascaded = kb.cancel_task(conn, parent, actor="operator")
+
+        assert cascaded == []
+        assert kb.get_task(conn, running).status == "running"
+        assert kb.get_task(conn, done_child).status == "done"
+        assert kb.get_task(conn, blocked_child).status == "blocked"
+
+
+def test_terminate_task_is_idempotent_on_terminal_tasks(kanban_home):
+    """Terminating an already-terminal task is a no-op returning []."""
+    with kb.connect() as conn:
+        done = kb.create_task(conn, title="done-parent")
+        kb.complete_task(conn, done)
+        assert kb.terminate_task(
+            conn, done, status="cancelled", actor="operator"
+        ) == []
+        assert kb.get_task(conn, done).status == "done"
+        assert kb.get_task(conn, done).cancel_reason is None
+
+        cancelled = kb.create_task(conn, title="cancelled-parent")
+        kb.cancel_task(conn, cancelled, actor="operator")
+        assert kb.terminate_task(
+            conn, cancelled, status="failed", actor="operator"
+        ) == []
+        assert kb.get_task(conn, cancelled).status == "cancelled"
+
+
+def test_terminate_task_unknown_task_and_invalid_status(kanban_home):
+    """Unknown id -> [] silently; invalid terminal status -> ValueError."""
+    with kb.connect() as conn:
+        assert kb.cancel_task(conn, "t_does_not_exist", actor="operator") == []
+        with pytest.raises(ValueError, match="terminal status"):
+            kb.terminate_task(
+                conn, "t_does_not_exist", status="banana", actor="operator"
+            )
+        parent = kb.create_task(conn, title="parent")
+        with pytest.raises(ValueError, match="terminal status"):
+            kb.terminate_task(conn, parent, status="ready", actor="operator")
+
+
+def test_cascade_cancels_child_with_multiple_parents(kanban_home):
+    """A child of a failed parent is cancelled even when it has OTHER
+    parents still pending — recompute_ready can never promote it."""
+    with kb.connect() as conn:
+        p_ok = kb.create_task(conn, title="ok-parent")
+        p_bad = kb.create_task(conn, title="bad-parent")
+        child = kb.create_task(conn, title="child", parents=(p_ok, p_bad))
+        assert kb.get_task(conn, child).status == "todo"
+
+        cascaded = kb.terminate_task(
+            conn, p_bad, status="failed", actor="dispatcher", reason="lost"
+        )
+        assert cascaded == [child]
+        assert kb.get_task(conn, child).status == "cancelled"
+        assert kb.get_task(conn, child).cancel_reason == "parent failed"
+
+
+def test_cancel_task_releases_claim_on_running_parent(kanban_home):
+    """Cancelling a running task clears claim state and closes the open
+    run so attempt history isn't stranded in 'running'."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        kb.claim_task(conn, parent, claimer="worker:1")
+        assert kb.get_task(conn, parent).claim_lock is not None
+
+        kb.cancel_task(conn, parent, actor="operator")
+
+        p = kb.get_task(conn, parent)
+        assert p.status == "cancelled"
+        assert p.claim_lock is None
+        assert p.claim_expires is None
+        assert p.worker_pid is None
+        runs = conn.execute(
+            "SELECT status, outcome FROM task_runs WHERE task_id = ?", (parent,)
+        ).fetchall()
+        assert len(runs) == 1
+        assert runs[0]["status"] == "reclaimed"
+        assert runs[0]["outcome"] == "reclaimed"
+
+
+def test_terminate_task_emits_audit_events(kanban_home):
+    """Parent and each cascaded child get a durable event (audit trail)."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child", parents=(parent,))
+        kb.terminate_task(
+            conn, parent, status="cancelled", actor="operator", reason="scope cut"
+        )
+
+        parent_events = kb.list_events(conn, parent)
+        assert [e.kind for e in parent_events if e.kind == "cancelled"]
+        child_events = kb.list_events(conn, child)
+        cancelled_events = [e for e in child_events if e.kind == "cancelled"]
+        assert len(cancelled_events) == 1
+        payload = cancelled_events[0].payload or {}
+        assert payload.get("reason") == "parent cancelled"
+        assert payload.get("cascade") is True
+        assert payload.get("parent_id") == parent
+
+
+def test_cancel_reason_round_trips_through_task_objects(kanban_home):
+    """cancel_reason is readable via get_task and list_tasks so list --json
+    (sibling card) and the dashboard can surface it."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child", parents=(parent,))
+        kb.terminate_task(
+            conn, parent, status="failed", actor="dispatcher", reason="boom"
+        )
+        listed = {t.id: t for t in kb.list_tasks(conn)}
+        assert listed[parent].status == "failed"
+        assert listed[parent].cancel_reason == "boom"
+        assert listed[child].status == "cancelled"
+        assert listed[child].cancel_reason == "parent failed"
+
+
+def test_terminate_task_emits_cascade_cancel_event_on_parent(kanban_home):
+    """Parent gets a cascade_cancel aggregate event listing all affected
+    children with their IDs, titles, and reasons."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent task")
+        child1 = kb.create_task(conn, title="child one", parents=(parent,))
+        child2 = kb.create_task(conn, title="child two", parents=(parent,))
+        # A non-todo child should NOT appear in the cascade_cancel event.
+        # Use initial_status="blocked" so it stays blocked (not promoted
+        # to todo by parent-gating, and not cascade-cancelled).
+        blocked_child = kb.create_task(
+            conn, title="blocked child", initial_status="blocked"
+        )
+        # Link blocked child to parent so it's a dependent
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+            (parent, blocked_child),
+        )
+        cascaded = kb.terminate_task(
+            conn, parent, status="cancelled", actor="op", reason="scope cut"
+        )
+        assert sorted(cascaded) == sorted([child1, child2])
+
+        parent_events = kb.list_events(conn, parent)
+        cc_events = [e for e in parent_events if e.kind == "cascade_cancel"]
+        assert len(cc_events) == 1
+        payload = cc_events[0].payload
+        assert payload["actor"] == "op"
+        assert payload["status"] == "cancelled"
+        assert payload["reason"] == "scope cut"
+        children = payload["children"]
+        assert len(children) == 2
+        child_ids = {c["child_id"] for c in children}
+        assert child_ids == {child1, child2}
+        # Each child entry has title and reason
+        for c in children:
+            assert "title" in c
+            assert "reason" in c
+            assert c["reason"] == "parent cancelled"
+
+
+def test_terminate_task_no_cascade_cancel_event_without_children(kanban_home):
+    """No cascade_cancel event is emitted when the parent has no todo
+    dependents."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent only")
+        kb.terminate_task(
+            conn, parent, status="failed", actor="op"
+        )
+        parent_events = kb.list_events(conn, parent)
+        cc_events = [e for e in parent_events if e.kind == "cascade_cancel"]
+        assert len(cc_events) == 0
+
+
+# ---------------------------------------------------------------------------
+# Tree-depth guard (kanban.max_depth)
+# ---------------------------------------------------------------------------
+
+
+def test_create_task_depth_guard_rejects_at_cap(kanban_home, monkeypatch):
+    """Creating a child that would exceed max_depth raises ValueError."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 3}},
+    )
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        child1 = kb.create_task(
+            conn, title="c1", assignee="ops", parents=[root]
+        )
+        child2 = kb.create_task(
+            conn, title="c2", assignee="ops", parents=[child1]
+        )
+        # child2 is at depth 3; a grandchild would be depth 4 > cap.
+        with pytest.raises(ValueError, match="depth 4.*max_depth is 3"):
+            kb.create_task(
+                conn, title="too deep", assignee="ops", parents=[child2]
+            )
+
+
+def test_create_task_depth_guard_allows_within_cap(kanban_home, monkeypatch):
+    """Creates within the cap succeed normally."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 5}},
+    )
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(conn, title="c2", assignee="ops", parents=[c1])
+        # c2 is depth 3; next child is depth 4 <= 5 — should succeed.
+        c3 = kb.create_task(conn, title="c3", assignee="ops", parents=[c2])
+        assert kb.get_task(conn, c3).title == "c3"
+
+
+def test_create_task_depth_guard_clamps_below_minimum(kanban_home, monkeypatch):
+    """Config values below MIN_MAX_DEPTH are silently clamped to 3."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 1}},  # below MIN=3
+    )
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(conn, title="c2", assignee="ops", parents=[c1])
+        # Effective cap is 3 (clamped), so depth 4 should fail.
+        with pytest.raises(ValueError, match="depth 4.*max_depth is 3"):
+            kb.create_task(
+                conn, title="nope", assignee="ops", parents=[c2]
+            )
+
+
+def test_create_task_depth_guard_root_always_allowed(kanban_home, monkeypatch):
+    """Root tasks (no parents) are always allowed regardless of cap."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 3}},
+    )
+    with kb.connect() as conn:
+        # Multiple roots should all succeed.
+        r1 = kb.create_task(conn, title="r1", assignee="ops")
+        r2 = kb.create_task(conn, title="r2", assignee="ops")
+        assert kb.get_task(conn, r1).title == "r1"
+        assert kb.get_task(conn, r2).title == "r2"
+
+
+def test_create_task_depth_guard_idempotent_retry_bypasses(kanban_home, monkeypatch):
+    """Idempotent re-creates skip the depth guard (no new node added)."""
+    from hermes_cli import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "load_config_readonly",
+        lambda: {"kanban": {"max_depth": 3}},
+    )
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="root", assignee="ops")
+        c1 = kb.create_task(conn, title="c1", assignee="ops", parents=[root])
+        c2 = kb.create_task(
+            conn, title="c2", assignee="ops", parents=[c1],
+            idempotency_key="depth-test-key",
+        )
+        # Re-create with same key at same depth should return existing id.
+        result = kb.create_task(
+            conn, title="c2-dup", assignee="ops", parents=[c1],
+            idempotency_key="depth-test-key",
+        )
+        assert result == c2
