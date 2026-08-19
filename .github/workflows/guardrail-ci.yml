@@ -1,0 +1,19 @@
+name: Guardrail CI
+
+on:
+  pull_request:
+    paths:
+      - 'skills/devops/kanban-*/**'
+      - 'skills/devops/kanban-*'
+
+permissions:
+  contents: read
+
+jobs:
+  guardrail:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Placeholder
+        run: echo "Guardrail job placeholder - implementation to be added by dependent task"
