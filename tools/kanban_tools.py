@@ -1464,6 +1464,20 @@ def _handle_create(args: dict, **kw) -> str:
             )
             new_task = kb.get_task(conn, new_tid)
             subscribed = _maybe_auto_subscribe(conn, new_tid)
+            # Advisory near-duplicate warnings (card_similarity_hook).
+            # Best-effort: never block creation on similarity check failure.
+            sim_warnings = []
+            try:
+                from hermes_cli import card_similarity_hook as _csh
+                _ws = _csh.check_after_create_with_titles(
+                    title=str(title).strip(),
+                    body=body,
+                    exclude_card_id=new_tid,
+                    conn=conn,
+                )
+                sim_warnings = [w.as_dict() for w in _ws]
+            except Exception:
+                pass
             return _ok(
                 task_id=new_tid,
                 status=new_task.status if new_task else None,
@@ -1471,6 +1485,7 @@ def _handle_create(args: dict, **kw) -> str:
                 workspace_path=new_task.workspace_path if new_task else None,
                 project_id=new_task.project_id if new_task else None,
                 subscribed=subscribed,
+                similarity_warnings=sim_warnings,
             )
         finally:
             conn.close()

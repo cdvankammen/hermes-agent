@@ -182,6 +182,10 @@ VALID_HOOKS: Set[str] = {
     # verification-stop nudge; this hook is for user/plugin policy and is
     # bounded by agent.max_verify_nudges.
     "pre_verify",
+    # Kanban lifecycle: fired after create_task commits (outside write_txn).
+    # Payload: {"task_id": str, "title": str, "body": str|None}.
+    # Advisory-only — callbacks must not block or mutate.
+    "kanban_task_created",
     "pre_api_request",
     "post_api_request",
     "api_request_error",

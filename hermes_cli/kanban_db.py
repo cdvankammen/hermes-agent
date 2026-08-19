@@ -3726,6 +3726,18 @@ def create_task(
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
+            # Fire the kanban_task_created lifecycle hook AFTER the write
+            # transaction commits, so plugin observers see durable state and
+            # never hold the SQLite write lock. Advisory-only: exceptions are
+            # swallowed by _fire_kanban_lifecycle_hook.
+            _fire_kanban_lifecycle_hook(
+                "kanban_task_created",
+                task_id,
+                title=title,
+                body=body,
+                assignee=assignee,
+                parents=list(parents),
+            )
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:

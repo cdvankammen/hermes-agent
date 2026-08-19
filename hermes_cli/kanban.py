@@ -1694,6 +1694,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
             running, message = _check_dispatcher_presence()
             if not running and message:
                 print(f"\n⚠  {message}", file=sys.stderr)
+    # Advisory near-duplicate warning (card_similarity_hook).
+    # Note: conn is closed by the with-block above, so we use the simpler
+    # check_after_create (index-only, no title resolution from DB).
+    try:
+        from hermes_cli import card_similarity_hook as _csh
+        _warnings = _csh.check_after_create(
+            title=task.title,
+            body=task.body,
+            exclude_card_id=task.id,
+        )
+        _formatted = _csh.format_warnings(_warnings)
+        if _formatted:
+            print(_formatted, file=sys.stderr)
+    except Exception:
+        pass  # advisory only — never block creation
     return 0
 
 
