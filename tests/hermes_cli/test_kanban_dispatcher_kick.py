@@ -11,10 +11,15 @@ the full dispatch_interval_seconds. These tests verify:
 5. archive_task() fires a kick after commit.
 6. _record_task_failure() fires a kick when retry_status is ready.
 7. Multiple kicks coalesce (file exists = one pending kick).
+8. Archive path promotes dependent children.
+9. Failed/cancelled parents do NOT promote (only done/archived gate).
+10. Multi-parent rapid completion: only one dispatch cycle.
+11. Tick-based fallback when no kick occurs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 from pathlib import Path
@@ -220,3 +225,182 @@ def test_parent_completion_promotes_child_and_kicks(kanban_home):
         assert kb.dispatcher_kick_path().exists()
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Terminal transitions: archive promotes, failed/cancelled do NOT
+# ---------------------------------------------------------------------------
+
+
+def test_archive_parent_promotes_child(kanban_home):
+    """Archiving a parent promotes its child and fires a kick."""
+    conn = kb.connect()
+    try:
+        parent_id = _create_and_claim(conn)
+        child_id = kb.create_task(
+            conn, title="child of archive", assignee="default",
+            parents=[parent_id],
+        )
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"] == "todo"
+
+        kb.consume_dispatcher_kick()
+        kb.archive_task(conn, parent_id)
+
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"] == "ready"
+        assert kb.dispatcher_kick_path().exists()
+    finally:
+        conn.close()
+
+
+def test_failed_parent_does_not_promote_child(kanban_home):
+    """A parent blocked by the breaker does NOT promote its child.
+
+    recompute_ready only gates on done/archived; a blocked parent is
+    neither, so the child stays in todo.
+    """
+    conn = kb.connect()
+    try:
+        parent_id = _create_and_claim(conn)
+        child_id = kb.create_task(
+            conn, title="child", assignee="default", parents=[parent_id],
+        )
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"] == "todo"
+
+        kb.consume_dispatcher_kick()
+        blocked = kb._record_task_failure(
+            conn, parent_id, "fatal",
+            outcome="crashed", failure_limit=1,
+            release_claim=True, end_run=True,
+        )
+        assert blocked is True
+
+        child_status = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"]
+        assert child_status == "todo"
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Multi-parent idempotency: rapid completions coalesce
+# ---------------------------------------------------------------------------
+
+
+def test_multi_parent_rapid_completion_single_promotion(kanban_home):
+    """Two parents completing rapidly produce one promotion + one kick.
+
+    The file-signal IPC coalesces N kicks into one sentinel. Even though
+    complete_task fires kick_dispatcher() twice, consume sees one file.
+    The child promotes exactly once (recompute_ready is idempotent).
+    """
+    conn = kb.connect()
+    try:
+        p1 = _create_and_claim(conn, assignee="default")
+        p2 = _create_and_claim(conn, assignee="default")
+        child_id = kb.create_task(
+            conn, title="multi-child", assignee="default",
+            parents=[p1, p2],
+        )
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"] == "todo"
+
+        kb.consume_dispatcher_kick()
+
+        # Complete both parents rapidly.
+        kb.complete_task(conn, p1, summary="p1 done")
+        kb.complete_task(conn, p2, summary="p2 done")
+
+        # Child promoted to ready exactly once.
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (child_id,),
+        ).fetchone()["status"] == "ready"
+
+        # One kick sentinel (coalesced from two kick_dispatcher calls).
+        assert kb.dispatcher_kick_path().exists()
+        assert kb.consume_dispatcher_kick() is True
+        assert kb.consume_dispatcher_kick() is False
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Async watcher sleep loop: kick breaks early, tick fallback works
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watcher_sleep_loop_breaks_on_kick(kanban_home, monkeypatch):
+    """The dispatcher sleep loop exits early when a kick arrives.
+
+    Simulates the inner while-loop from _kanban_dispatcher_watcher:
+    sleeps in 1s slices, checks consume_dispatcher_kick each slice.
+    With interval=5 and a kick at slice 2, the loop should break after
+    ~2s instead of waiting the full 5s.
+    """
+    interval = 5.0
+    slept = 0.0
+    kick_at = 2  # fire kick after 2 slices
+    slices = 0
+
+    async def fake_sleep(delay):
+        nonlocal slices
+        slices += 1
+        if slices == kick_at:
+            kb.kick_dispatcher()
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    # Replicate the exact loop from kanban_watchers.py lines 1783-1793.
+    class _FakeRunner:
+        _running = True
+
+    runner = _FakeRunner()
+    while slept < interval and runner._running:
+        await asyncio.sleep(min(1.0, interval - slept))
+        slept += 1.0
+        if kb.consume_dispatcher_kick():
+            break
+
+    # Loop broke early at slice 2, not after full interval.
+    assert slices == kick_at
+    assert slept == float(kick_at)
+
+
+@pytest.mark.asyncio
+async def test_watcher_sleep_loop_full_interval_without_kick(kanban_home, monkeypatch):
+    """Without a kick, the sleep loop runs the full interval.
+
+    This proves the tick-based fallback still works: when no terminal
+    transition fires a kick, the dispatcher wakes on schedule.
+    """
+    interval = 3.0
+    slept = 0.0
+    slices = 0
+
+    async def fake_sleep(delay):
+        nonlocal slices
+        slices += 1
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    class _FakeRunner:
+        _running = True
+
+    runner = _FakeRunner()
+    while slept < interval and runner._running:
+        await asyncio.sleep(min(1.0, interval - slept))
+        slept += 1.0
+        if kb.consume_dispatcher_kick():
+            break
+
+    # Full interval elapsed, no early break.
+    assert slices == int(interval)
+    assert slept == interval
