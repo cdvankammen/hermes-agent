@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_swarm as ks
+from hermes_cli import kanban_teleport as kt
 
 
 # ---------------------------------------------------------------------------
@@ -1025,6 +1026,47 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_repair.add_argument("--json", action="store_true",
                           help="Emit the repair report as JSON")
 
+    # --- teleport ---
+    p_teleport = sub.add_parser(
+        "teleport",
+        help="Move a task between boards preserving full history",
+        description=(
+            "Teleport exactly one task from a source board to a destination "
+            "board while preserving comments, attachments, event history, and "
+            "run history. Leaves an archived copy on the source board."
+        ),
+    )
+    p_teleport.add_argument("--from", dest="from_board", required=False,
+                            help="Source board slug")
+    p_teleport.add_argument("--to", dest="to_board", required=False,
+                            help="Destination board slug")
+    p_teleport.add_argument("--task", required=False,
+                            help="Task id to teleport (exactly one)")
+    p_teleport.add_argument("--export-file", default=None,
+                            help="Envelope output path (default: ./teleport-<task-id>.json)")
+    p_teleport.add_argument("--export-dir", default=None,
+                            help="Directory for attachment blobs (default: embed base64)")
+    p_teleport.add_argument("--import-file", default=None,
+                            help="Envelope input path (alias of --export-file)")
+    p_teleport.add_argument("--import-dir", default=None,
+                            help="Attachment blob directory (alias of --export-dir)")
+    p_teleport.add_argument("--tenant", default=None,
+                            help="Override tenant on destination row")
+    p_teleport.add_argument("--resubscribe", action="append", default=[],
+                            help="Repeatable; format platform:chat_id:thread_id")
+    p_teleport.add_argument("--force", action="store_true",
+                            help="Permit teleport of a running task")
+    p_teleport.add_argument("--no-files", action="store_true",
+                            help="Migrate attachment metadata only")
+    p_teleport.add_argument("--lock-timeout", type=int, default=30,
+                            help="Max wait for write locks (seconds, default: 30)")
+    p_teleport.add_argument("--rollback", action="store_true",
+                            help="Undo a previously completed teleport")
+    p_teleport.add_argument("--yes", action="store_true",
+                            help="Skip interactive confirmation")
+    p_teleport.add_argument("--verbose", action="store_true",
+                            help="Print per-step diagnostics to stderr")
+
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser
 
@@ -1162,6 +1204,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
             "gc":       _cmd_gc,
+            "teleport": _cmd_teleport,
         }
         handler = handlers.get(action)
         if not handler:
@@ -1220,6 +1263,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "specify",
     "decompose",
     "gc",
+    "teleport",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -3372,6 +3416,16 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     print(f"GC complete: {removed_ws} workspace(s), "
           f"{removed_events} event row(s), {removed_logs} log file(s) removed")
     return 0
+
+
+def _cmd_teleport(args: argparse.Namespace) -> int:
+    """Teleport one task between boards (cross-board move with history).
+
+    Delegates to ``hermes_cli.kanban_teleport`` which implements the full
+    protocol: export envelope, import into destination in one transaction,
+    verify, archive the source, and support ``--rollback``.
+    """
+    return kt.cmd_teleport(args)
 
 
 def _cmd_repair(args: argparse.Namespace) -> int:
