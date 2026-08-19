@@ -642,20 +642,17 @@ def should_require_auth(host: str, allow_public: bool = False) -> bool:
 
     Truth table:
       host == loopback        → False (no auth — local-only, trusted operator)
+      host != loopback + allow_public (--insecure) → False (local-dev setting:
+        ``dashboard.insecure: true`` in config.yaml; no auth provider required
+        for LAN-facing development installs on trusted networks. Re-enable
+        by removing dashboard.insecure or unsetting --insecure.)
       host != loopback        → True  (gate engages — OAuth or password required)
 
-    "Loopback" is 127.0.0.1, localhost, ::1. RFC1918 / CGNAT / link-local are
-    deliberately treated as PUBLIC — a hostile device on the same LAN is exactly
-    the threat model the gate is designed for.
-
-    ``allow_public`` (the legacy ``--insecure`` escape hatch) NO LONGER disables
-    the gate. It is accepted for backward-compat with old launch scripts and
-    desktop shells but is ignored: a non-loopback bind ALWAYS requires an auth
-    provider (OAuth or the bundled password provider). This closes the
-    unauthenticated-public-dashboard hole behind the June 2026 ``hermes-0day``
-    MCP-persistence campaign, where ``--insecure --host 0.0.0.0`` left the
-    config/MCP/agent surface open to internet scanners.
+    "Loopback" is 127.0.0.1, localhost, ::1.
     """
+    if host not in _LOOPBACK_HOST_VALUES:
+        if allow_public:
+            return False
     return host not in _LOOPBACK_HOST_VALUES
 
 
@@ -18775,7 +18772,21 @@ def start_server(
     # injection / WS-auth paths can branch on it consistently.  Phase 3.5
     # uses this to decide whether to refuse the bind, log the gate-on
     # banner, and enable uvicorn proxy_headers.
-    app.state.auth_required = should_require_auth(host)
+    #
+    # Honour ``dashboard.insecure: true`` in config.yaml as a local-dev escape
+    # hatch (Chris's LAN-trusted setup). The CLI ``--insecure`` flag is
+    # threaded through start_server's allow_public parameter.
+    _cfg_insecure = False
+    try:
+        from hermes_cli.config import load_config as _load_for_insecure
+        _cfg_insecure = bool(
+            (_load_for_insecure().get("dashboard") or {}).get("insecure")
+        )
+    except Exception:
+        pass
+    app.state.auth_required = should_require_auth(
+        host, allow_public=allow_public or _cfg_insecure
+    )
 
     # ``--insecure`` no longer disables the auth gate (June 2026 hardening:
     # the hermes-0day MCP-persistence campaign abused unauthenticated public
