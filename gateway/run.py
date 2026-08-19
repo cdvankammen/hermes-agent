@@ -15655,6 +15655,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter.gateway_runner = self  # For cross-platform delivery
             return adapter
 
+        elif platform == Platform.WEBHOOK_OUTBOUND:
+            from gateway.platforms.webhook_outbound import (
+                OutboundWebhookAdapter,
+                check_webhook_outbound_requirements,
+            )
+            if not check_webhook_outbound_requirements():
+                logger.warning("Webhook outbound: aiohttp not installed")
+                return None
+            adapter = OutboundWebhookAdapter(config)
+            adapter.gateway_runner = self
+            return adapter
+
         elif platform == Platform.MSGRAPH_WEBHOOK:
             from gateway.platforms.msgraph_webhook import (
                 MSGraphWebhookAdapter,

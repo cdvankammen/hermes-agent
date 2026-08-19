@@ -816,11 +816,18 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
              "(used by /kanban subscribe in the gateway adapter)",
     )
     p_nsub.add_argument("task_id")
-    p_nsub.add_argument("--platform", required=True)
-    p_nsub.add_argument("--chat-id", required=True)
+    p_nsub.add_argument("--platform", required=False, default=None)
+    p_nsub.add_argument("--chat-id", required=False, default=None)
     p_nsub.add_argument("--thread-id", default=None)
     p_nsub.add_argument("--user-id", default=None)
     p_nsub.add_argument("--user-id-alt", default=None)
+    p_nsub.add_argument(
+        "--deliver-webhook-url",
+        default=None,
+        help="Register an outbound webhook subscription: POSTs a JSON payload "
+             "to this URL on terminal events. Implies --platform webhook_outbound. "
+             "The URL is stored in delivery_metadata.webhook_url.",
+    )
     p_nsub.add_argument(
         "--chat-type",
         choices=("dm", "group", "channel", "thread"),
@@ -2950,33 +2957,122 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
+    # --deliver-webhook-url implies --platform webhook_outbound and
+    # stores the URL in delivery_metadata.webhook_url.
+    webhook_url = getattr(args, "deliver_webhook_url", None)
+    platform = args.platform
+    chat_id = args.chat_id
+    delivery_metadata = None
+    if webhook_url:
+        if not webhook_url.startswith(("http://", "https://")):
+            print("webhook URL must use http:// or https://", file=sys.stderr)
+            return 1
+        platform = platform or "webhook_outbound"
+        if platform != "webhook_outbound":
+            print("--deliver-webhook-url requires --platform webhook_outbound",
+                  file=sys.stderr)
+            return 1
+        chat_id = chat_id or f"webhook:{args.task_id}"
+        delivery_metadata = {"webhook_url": webhook_url}
+    elif not platform or not chat_id:
+        print("--platform and --chat-id are required (or use --deliver-webhook-url)",
+              file=sys.stderr)
+        return 1
     with kb.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             print(f"no such task: {args.task_id}", file=sys.stderr)
             return 1
         kb.add_notify_sub(
             conn, task_id=args.task_id,
-            platform=args.platform, chat_id=args.chat_id,
+            platform=platform, chat_id=chat_id,
             chat_type=args.chat_type,
             thread_id=args.thread_id, user_id=args.user_id,
             user_id_alt=getattr(args, "user_id_alt", None),
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
+            delivery_metadata=delivery_metadata,
         )
-    print(f"Subscribed {args.platform}:{args.chat_id}"
+    print(f"Subscribed {platform}:{chat_id}"
           + (f":{args.thread_id}" if args.thread_id else "")
           + f" to {args.task_id}")
     return 0
 
 
+def _adapter_health_for_subs(
+    subs: list[dict],
+) -> dict[tuple[str, str], str]:
+    """Map (notifier_profile, platform) → adapter state from gateway_state.json.
+
+    Reads every profile's gateway_state.json to discover which adapters are
+    connected.  Returns a dict keyed by (profile, platform) with the
+    platform's ``state`` value (``"connected"``, ``"retrying"``, ``"fatal"``,
+    etc.).  Profiles whose status file is missing or unreadable are omitted
+    from the result so callers treat them as unknown (disconnected).
+    """
+    health: dict[tuple[str, str], str] = {}
+    try:
+        from hermes_constants import get_default_hermes_root
+        root = get_default_hermes_root()
+    except Exception:
+        return health
+    status_filename = "gateway_state.json"
+    # Collect (profile_name, home_dir) pairs to scan.
+    profile_homes: list[tuple[str, Path]] = []
+    if root.is_dir():
+        profile_homes.append(("default", root))
+    profiles_dir = root / "profiles"
+    if profiles_dir.is_dir():
+        try:
+            for entry in sorted(profiles_dir.iterdir()):
+                if entry.is_dir() and (entry / "config.yaml").is_file():
+                    profile_homes.append((entry.name, entry))
+        except OSError:
+            pass
+    for profile_name, home_dir in profile_homes:
+        status_path = home_dir / status_filename
+        try:
+            with open(status_path, "r", encoding="utf-8") as fh:
+                status = json.load(fh)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        platforms = status.get("platforms") or {}
+        if not isinstance(platforms, dict):
+            continue
+        for plat_key, plat_info in platforms.items():
+            if not isinstance(plat_info, dict):
+                continue
+            # The key may be "slack" or "profile:slack" for multiplexed
+            # gateways; only accept bare platform keys.
+            if ":" in plat_key:
+                continue
+            state = plat_info.get("state")
+            if isinstance(state, str):
+                health[(profile_name, plat_key)] = state
+    return health
+
+
 def _cmd_notify_list(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
         subs = kb.list_notify_subs(conn, args.task_id)
+    if not subs:
+        if getattr(args, "json", False):
+            print(json.dumps([], indent=2, ensure_ascii=False))
+        else:
+            print("(no subscriptions)")
+        return 0
+    # Annotate rows with adapter health from the live gateway status.
+    adapter_health = _adapter_health_for_subs(subs)
+    for s in subs:
+        profile = s.get("notifier_profile") or "default"
+        platform = (s.get("platform") or "").lower()
+        state = adapter_health.get((profile, platform))
+        if state and state != "connected":
+            s["adapter_health"] = f"adapter disconnected ({state})"
+        elif state is None:
+            # No status file found — gateway not running or profile unknown.
+            s["adapter_health"] = "adapter disconnected"
     if getattr(args, "json", False):
         print(json.dumps(subs, indent=2, ensure_ascii=False))
-        return 0
-    if not subs:
-        print("(no subscriptions)")
         return 0
     for s in subs:
         thr = f":{s['thread_id']}" if s.get("thread_id") else ""
@@ -2986,8 +3082,9 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
         ctype = s.get("chat_type") or "dm"
         ct = "" if ctype == "dm" else f"  chat_type={ctype}"
         uid_alt = f"  user_id_alt={s['user_id_alt']}" if s.get("user_id_alt") else ""
+        health_ann = f"  ⚠ {s['adapter_health']}" if s.get("adapter_health") else ""
         print(f"  {s['task_id']:10s}  {s['platform']}:{s['chat_id']}{thr}"
-              f"  (since event {s['last_event_id']}){owner}{ct}{uid_alt}{mode}")
+              f"  (since event {s['last_event_id']}){owner}{ct}{uid_alt}{mode}{health_ann}")
     return 0
 
 

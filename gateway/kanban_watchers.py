@@ -494,6 +494,32 @@ class GatewayKanbanWatchersMixin:
                     # (or default) genuinely has no adapter for the platform.
                     adapter = self._authorization_adapter(plat, sub_profile or None)
                     if adapter is None:
+                        # webhook_outbound is a push-only adapter that needs
+                        # no live connection or config.yaml entry. Create it
+                        # on-demand when a subscription exists but no
+                        # adapter is registered in self.adapters.
+                        if platform_str == "webhook_outbound":
+                            try:
+                                from gateway.platforms.webhook_outbound import (
+                                    OutboundWebhookAdapter,
+                                    check_webhook_outbound_requirements,
+                                )
+                                if check_webhook_outbound_requirements():
+                                    adapter = OutboundWebhookAdapter()
+                                    adapter.gateway_runner = self
+                                else:
+                                    logger.warning(
+                                        "kanban notifier: webhook_outbound "
+                                        "aiohttp not available for %s",
+                                        sub["task_id"],
+                                    )
+                            except Exception as exc:
+                                logger.debug(
+                                    "kanban notifier: webhook_outbound "
+                                    "on-demand create failed for %s: %s",
+                                    sub["task_id"], exc,
+                                )
+                    if adapter is None:
                         logger.debug(
                             "kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
                             platform_str, sub["task_id"],
