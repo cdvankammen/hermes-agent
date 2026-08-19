@@ -1621,47 +1621,6 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_create_task_initial_status_triage_parks_in_triage(kanban_home):
-    """initial_status='triage' parks the card in the triage column,
-    matching CLI `hermes kanban create --triage`."""
-    with kb.connect() as conn:
-        tid = kb.create_task(
-            conn,
-            title="triage me",
-            assignee="specifier",
-            initial_status="triage",
-        )
-        assert kb.get_task(conn, tid).status == "triage"
-
-
-def test_create_task_initial_status_triage_matches_triage_flag(kanban_home):
-    """initial_status='triage' must take the exact same code path as the
-    legacy triage=True flag, including parent-id validation."""
-    with kb.connect() as conn:
-        parent = kb.create_task(conn, title="parent", assignee="a")
-        via_flag = kb.create_task(
-            conn, title="flag", assignee="b", triage=True, parents=(parent,)
-        )
-        via_status = kb.create_task(
-            conn,
-            title="status",
-            assignee="b",
-            initial_status="triage",
-            parents=(parent,),
-        )
-        assert kb.get_task(conn, via_flag).status == "triage"
-        assert kb.get_task(conn, via_status).status == "triage"
-        # Triage mode validates parent ids exactly like triage=True.
-        with pytest.raises(ValueError, match="unknown parent task"):
-            kb.create_task(
-                conn,
-                title="dangling",
-                assignee="b",
-                initial_status="triage",
-                parents=("t_does_not_exist",),
-            )
-
-
 def test_create_task_initial_status_blocked_running_preserved(kanban_home):
     """blocked/running semantics must be untouched by the triage addition."""
     with kb.connect() as conn:

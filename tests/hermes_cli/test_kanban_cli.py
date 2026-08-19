@@ -14,6 +14,26 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 
 
+def _create_via_cli(kanban_home, title: str, *extra_args: str) -> int:
+    """Invoke `kanban create <title> <extra_args>` through the real CLI
+    entry point and return the integer exit code. ``kanban_home`` is the
+    pytest fixture that sets HERMES_KANBAN_HOME; we accept it as a
+    positional so callers can't forget to request the fixture.
+
+    Captured output (stdout/stderr) flows through pytest's capsys, so
+    assertions on ``capsys.readouterr()`` see exactly what the CLI
+    printed — including the depth-cap error path's stderr message.
+    """
+    import argparse
+    _wrap = argparse.ArgumentParser(prog="/kanban-wrap", add_help=False)
+    _top_sub = _wrap.add_subparsers(dest="_top")
+    kanban_parser = kc.build_parser(_top_sub)
+    kanban_parser.prog = "/kanban"
+    tokens = ["create", title, *extra_args]
+    args = kanban_parser.parse_args(tokens)
+    return kc.kanban_command(args)
+
+
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
