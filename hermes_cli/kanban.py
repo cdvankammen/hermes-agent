@@ -861,6 +861,32 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_nlist.add_argument("task_id", nargs="?", default=None)
     p_nlist.add_argument("--json", action="store_true")
 
+    p_audit = sub.add_parser(
+        "audit-subs",
+        help="Read-only audit of notify subscription coverage vs canonical binding",
+    )
+    p_audit.add_argument(
+        "--canonical-platform", default="discord",
+        help="Canonical platform (default: discord)",
+    )
+    p_audit.add_argument(
+        "--canonical-chat-id", default="1512401115608518707",
+        help="Canonical chat id (default: this board's discord channel)",
+    )
+    p_audit.add_argument(
+        "--canonical-thread-id", default="1538224761245536266",
+        help="Canonical thread id (default: this board's discord thread)",
+    )
+    p_audit.add_argument(
+        "--fix", action="store_true",
+        help="Subscribe missing cards to the canonical binding (MUTATION — "
+             "requires --yes or interactive confirmation; not in t_1c90805c scope)",
+    )
+    p_audit.add_argument(
+        "--yes", action="store_true",
+        help="Skip bulk confirmation prompt when --fix targets >5 cards",
+    )
+
     p_nrm = sub.add_parser(
         "notify-unsubscribe",
         help="Remove a gateway subscription from a task",
@@ -1200,6 +1226,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "notify-subscribe":   _cmd_notify_subscribe,
             "notify-list":        _cmd_notify_list,
             "notify-unsubscribe": _cmd_notify_unsubscribe,
+            "audit-subs":         _cmd_audit_subs,
             "context":  _cmd_context,
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
@@ -3143,6 +3170,47 @@ def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
         print("(no such subscription)", file=sys.stderr)
         return 1
     print(f"Unsubscribed from {args.task_id}")
+    return 0
+
+
+def _cmd_audit_subs(args: argparse.Namespace) -> int:
+    """Read-only subscription coverage audit. See t_1c90805c / SUBSCRIPTION_AUDIT_SPEC.md."""
+    from hermes_cli.kanban_audit_subs import run_audit, format_human_summary
+
+    board = getattr(args, "board", None) or os.environ.get("HERMES_KANBAN_BOARD") or "default"
+
+    if getattr(args, "fix", False):
+        print(
+            "audit-subs --fix is not implemented in this task (t_1c90805c). "
+            "Fix mutation lives in t_fee941ee.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        with kb.connect_closing() as conn:
+            result = run_audit(
+                conn,
+                board=board,
+                canonical_platform=args.canonical_platform,
+                canonical_chat_id=args.canonical_chat_id,
+                canonical_thread_id=args.canonical_thread_id,
+            )
+    except Exception as exc:
+        print(f"audit-subs: error: {exc}", file=sys.stderr)
+        return 2
+
+    # Machine-readable JSON to stdout
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+    # Human summary to stderr
+    human = format_human_summary(result)
+    print(human, file=sys.stderr)
+
+    # Exit code: 0 = clean, 1 = gaps found
+    s = result["summary"]
+    if s["missing_canonical"] > 0 or s["invalid_canonical"] > 0:
+        return 1
     return 0
 
 
