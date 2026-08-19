@@ -607,6 +607,82 @@ def current_board_path() -> Path:
     return kanban_home() / "kanban" / "current"
 
 
+# ---------------------------------------------------------------------------
+# Event-kick dispatcher signalling (EP8-05-GAP A2)
+# ---------------------------------------------------------------------------
+#
+# The embedded dispatcher ticks every ``dispatch_interval_seconds`` (default
+# 60s), so a dependent child whose parent just completed can wait up to a full
+# interval before ``recompute_ready`` promotes it and a spawn attempt lands.
+# The event-kick closes that latency gap: terminal task transitions
+# (completed / gave_up / archived) drop a sentinel file that the dispatcher's
+# 1s sleep slices observe, letting it run the next dispatch cycle immediately
+# instead of sleeping out the remainder of the interval.
+#
+# The sentinel lives next to the dispatcher lock at the machine-global kanban
+# root, so workers (separate OS processes spawned by the gateway) can signal
+# the dispatcher without any in-process channel. ``touch`` is atomic and
+# idempotent: N workers completing within the same sleep window coalesce into
+# a single pending kick, and a kick that arrives while a dispatch cycle is
+# already running simply leaves the sentinel set for the next sleep slice.
+# The dispatcher clears the file only when it actually runs a cycle, so a
+# kick that lands during the cycle is not lost.
+#
+# This is a pure wake-up hint — it NEVER bypasses the guards inside
+# ``dispatch_once`` (single-writer lock, rate limits, cooldowns, concurrency
+# caps, memory pressure). A spurious kick at worst costs one extra dispatch
+# cycle on an idle board, which is the same cost the tick itself pays and is
+# already bounded by the dispatcher's own locking.
+KICK_FILENAME = ".dispatcher.kick"
+
+
+def dispatcher_kick_path() -> Path:
+    """Path to the event-kick sentinel file at the machine-global kanban root.
+
+    Shared across boards and profiles by design: any worker on any board can
+    wake the (single, lock-held) dispatcher, which then re-enumerates all
+    boards on its next cycle.
+    """
+    return kanban_home() / "kanban" / KICK_FILENAME
+
+
+def kick_dispatcher() -> None:
+    """Signal the embedded dispatcher that a dispatch cycle is wanted now.
+
+    Called from task lifecycle finalization paths (``complete_task``,
+    ``archive_task``, ``_record_task_failure``) AFTER their write txn has
+    committed, so a kick never fires from inside a SQLite write lock and the
+    dispatcher always observes durable board state. Best-effort: any failure
+    (read-only kanban root, exotic filesystem) is swallowed — the periodic
+    tick remains the fallback, exactly as before.
+    """
+    try:
+        path = dispatcher_kick_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except Exception as exc:  # pragma: no cover - defensive
+        _log.debug("kanban kick: failed to touch dispatcher kick file: %s", exc)
+
+
+def consume_dispatcher_kick() -> bool:
+    """Atomically clear the event-kick sentinel; True if a kick was pending.
+
+    Called by the dispatcher right before it runs a cycle. Clearing BEFORE
+    the cycle (rather than after) means a kick that lands during the cycle
+    leaves the file set again and is picked up by the next sleep slice —
+    the kick is never lost. Idempotent: concurrent consumers race on the
+    atomic unlink; the loser sees False and does nothing.
+    """
+    try:
+        path = dispatcher_kick_path()
+        if path.exists():
+            path.unlink()
+            return True
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return False
+
+
 def get_current_board() -> str:
     """Return the active board slug, honouring the resolution chain.
 
@@ -5690,6 +5766,11 @@ def complete_task(
             run_id=run_id,
             summary=(summary if summary is not None else result),
         )
+    # EP8-05-GAP A2: a completed parent may have children waiting in
+    # ``todo`` — recompute_ready() above already promoted them to
+    # ``ready``, so wake the embedded dispatcher to pick them up within
+    # ~1s instead of waiting out the rest of dispatch_interval_seconds.
+    kick_dispatcher()
     return True
 
 
@@ -7674,6 +7755,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     # Reap the workspace on archive too — tasks archived without ever
     # completing previously kept their scratch dir / worktree forever.
     _cleanup_workspace(conn, task_id)
+    # EP8-05-GAP A2: archiving a parent may unblock children; wake the
+    # dispatcher so they promote and spawn within ~1s, not on the next tick.
+    kick_dispatcher()
     return True
 
 
@@ -9460,6 +9544,14 @@ def _record_task_failure(
                     run_id=run_id,
                 )
             # Timeout/crash path's caller already emitted its own event.
+    # EP8-05-GAP A2: a failed task that will retry (blocked=False, goes back
+    # to ready/review) is immediately spawnable — wake the dispatcher instead
+    # of waiting out the tick interval. A tripped breaker (blocked=True) parks
+    # the task in blocked until human intervention, so no kick needed. The
+    # txn above has committed by this point, so the dispatcher sees durable
+    # state.
+    if not blocked:
+        kick_dispatcher()
     return blocked
 
 

@@ -1775,9 +1775,21 @@ class GatewayKanbanWatchersMixin:
 
             # Sleep in 1s slices so shutdown is snappy — otherwise a stop()
             # waits up to `interval` seconds for the current sleep to finish.
+            # EP8-05-GAP A2: each slice also checks the event-kick sentinel, so
+            # a terminal task transition wakes the dispatcher within ~1s instead
+            # of waiting out the remainder of the interval. The kick file lives
+            # at the machine-global kanban root (shared across boards/profiles),
+            # so a worker on any board can wake the single dispatcher.
             slept = 0.0
             while slept < interval and self._running:
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0
+                if _kb.consume_dispatcher_kick():
+                    logger.debug(
+                        "kanban dispatcher: event kick consumed after %.1fs of "
+                        "%.1fs sleep; running early cycle",
+                        slept, interval,
+                    )
+                    break
 
         self._release_kanban_dispatcher_lock()
