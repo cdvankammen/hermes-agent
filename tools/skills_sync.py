@@ -29,7 +29,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from hermes_constants import get_bundled_skills_dir, get_hermes_home, get_optional_skills_dir
-from agent.skill_utils import is_excluded_skill_path
+from agent.skill_utils import is_excluded_skill_path, walk_skill_files
 from typing import Dict, List, Optional, Set, Tuple
 from utils import atomic_replace
 
@@ -48,6 +48,44 @@ MANIFEST_FILE = SKILLS_DIR / ".bundled_manifest"
 # hermes_cli.profiles.NO_BUNDLED_SKILLS_MARKER (kept as a literal here to
 # avoid importing the CLI layer into this low-level sync module).
 NO_BUNDLED_SKILLS_MARKER = ".no-bundled-skills"
+
+# A profile's skills/ directory containing a ``.curated_lock`` file documents an
+# explicit, hand-maintained skill set (e.g. a SOUL.md-curated subset). Bulk
+# sync paths MUST NOT overwrite that intent without an explicit override. This
+# mirrors the existing ``.no-bundled-skills`` opt-out marker but is advisory
+# prose in SOUL.md / the lock file itself is enforced below.
+CURATED_LOCK_FILENAME = ".curated_lock"
+
+
+def _curated_lock_path() -> Path:
+    """Return the active skills dir's ``.curated_lock`` path at call time."""
+    return get_hermes_home() / "skills" / CURATED_LOCK_FILENAME
+
+
+def is_curated_locked(force: bool = False) -> bool:
+    """True when the active profile's skills dir carries a ``.curated_lock``.
+
+    ``force`` short-circuits the check so callers can bypass the guard after an
+    explicit user override (``--force`` / ``--override-curated-lock``).
+    """
+    if force:
+        return False
+    return _curated_lock_path().is_file()
+
+
+def _assert_not_curated_locked(force: bool = False) -> None:
+    """Raise ``PermissionError`` if the skills dir is curated-locked.
+
+    The sync paths catch this and convert it into a clean skip-and-warn so a
+    locked profile is never silently mutated, matching the behaviour of the
+    ``.no-bundled-skills`` opt-out. Callers that swallow the exception MUST log
+    the explicit bypass warning themselves.
+    """
+    if is_curated_locked(force=force):
+        raise PermissionError(
+            f"skills dir is curated-locked by {_curated_lock_path()}; "
+            "refusing bulk sync. Pass --force / --override-curated-lock to bypass."
+        )
 
 
 def _get_bundled_dir() -> Path:
@@ -230,14 +268,17 @@ def _compute_relative_dest(skill_dir: Path, bundled_dir: Path) -> Path:
 
 
 def _dir_hash(directory: Path) -> str:
-    """Compute a hash of all file contents in a directory for change detection."""
+    """Compute a hash of all file contents in a directory for change detection.
+
+    Skips excluded dirs (.venv, node_modules, __pycache__, etc.) and .bak
+    backup files via the shared walk_skill_files() iterator.
+    """
     hasher = hashlib.md5()
     try:
-        for fpath in sorted(directory.rglob("*")):
-            if fpath.is_file():
-                rel = fpath.relative_to(directory)
-                hasher.update(str(rel).encode("utf-8"))
-                hasher.update(fpath.read_bytes())
+        for fpath in walk_skill_files(directory):
+            rel = fpath.relative_to(directory)
+            hasher.update(str(rel).encode("utf-8"))
+            hasher.update(fpath.read_bytes())
     except (OSError, IOError):
         pass
     return hasher.hexdigest()
@@ -255,11 +296,13 @@ def _safe_rel_install_path(path: Path, base: Path) -> str:
 
 
 def _skill_file_list(skill_dir: Path) -> List[str]:
-    """List files inside a skill directory in lock-file format."""
+    """List files inside a skill directory in lock-file format.
+
+    Skips excluded dirs and .bak backup files via walk_skill_files().
+    """
     files: List[str] = []
-    for fpath in sorted(skill_dir.rglob("*")):
-        if fpath.is_file():
-            files.append(fpath.relative_to(skill_dir).as_posix())
+    for fpath in walk_skill_files(skill_dir):
+        files.append(fpath.relative_to(skill_dir).as_posix())
     return files
 
 
@@ -316,13 +359,37 @@ def _move_to_restore_backup(path: Path, backup_root: Path) -> str:
     return rel.as_posix()
 
 
-def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict:
+def restore_official_optional_skill(name: str, *, restore: bool = False, force: bool = False) -> dict:
     """Restore one or all official optional skills from repo source.
 
     ``restore=False`` only performs exact-match provenance backfill. ``restore=True``
     repairs already-mutated/reorganized skills by backing up matching active
     copies and copying the official optional source into its canonical path.
+
+    A profile whose skills/ dir carries a ``.curated_lock`` documents a
+    hand-maintained skill set; bulk restore (``restore=True``) is refused unless
+    ``force`` is passed, mirroring ``sync_skills()``'s curated-lock guard.
+    Provenance-only backfill (``restore=False``) never writes skill trees, so it
+    is unaffected by the lock.
     """
+    # Curated-lock guard: refuse to bulk-copy optional skills into a locked dir.
+    if restore and is_curated_locked(force=force):
+        lock = _curated_lock_path()
+        logger.warning(
+            "Refusing official-optional restore into curated-locked skills dir %s; "
+            "override with --force / --override-curated-lock",
+            lock,
+        )
+        return {
+            "ok": False,
+            "message": (
+                f"Skills dir is curated-locked by {lock}; pass "
+                "--force / --override-curated-lock to bypass."
+            ),
+            "restored": [], "backfilled": [],
+            "backed_up": [], "skipped_curated_lock": True,
+        }
+
     index = _optional_skill_index()
     if not index:
         return {"ok": False, "message": "No official optional skills directory found.", "restored": [], "backfilled": [], "backed_up": []}
@@ -480,14 +547,91 @@ def _backfill_optional_provenance(quiet: bool = False) -> List[str]:
     return backfilled
 
 
-def sync_skills(quiet: bool = False) -> dict:
+def _dir_hash_legacy(directory: Path) -> str:
+    """Pre-refactor hash: includes ALL files (no exclusion filtering).
+
+    Used only by the v2 manifest migration to detect entries computed with
+    the old rglob-all algorithm so they can be re-baselined.
+    """
+    hasher = hashlib.md5()
+    try:
+        for fpath in sorted(directory.rglob("*")):
+            if fpath.is_file():
+                rel = fpath.relative_to(directory)
+                hasher.update(str(rel).encode("utf-8"))
+                hasher.update(fpath.read_bytes())
+    except (OSError, IOError):
+        pass
+    return hasher.hexdigest()
+
+
+def _migrate_manifest_hashes(bundled_dir: Path, manifest: Dict[str, str]) -> List[str]:
+    """Re-baseline manifest entries whose hashes were computed with the old method.
+
+    Returns the list of skill names whose manifest entry was updated.
+    """
+    migrated: List[str] = []
+    for skill_name, recorded_hash in list(manifest.items()):
+        if skill_name.startswith("__"):
+            continue  # sentinel keys
+        # Find the bundled source for this skill
+        candidates = list(bundled_dir.rglob(skill_name))
+        skill_src = None
+        for c in candidates:
+            if c.is_dir() and c.name == skill_name:
+                skill_src = c
+                break
+        if skill_src is None:
+            continue
+        legacy_hash = _dir_hash_legacy(skill_src)
+        if recorded_hash == legacy_hash:
+            new_hash = _dir_hash(skill_src)
+            if new_hash != legacy_hash:
+                manifest[skill_name] = new_hash
+                migrated.append(skill_name)
+    return migrated
+
+
+def sync_skills(quiet: bool = False, *, force: bool = False) -> dict:
     """
     Sync bundled skills into ~/.hermes/skills/ using the manifest.
+
+    Args:
+        quiet: suppress per-skill stdout progress.
+        force: bypass a ``.curated_lock`` on the target skills dir (see below).
 
     Returns:
         dict with keys: copied (list), updated (list), skipped (int),
                         user_modified (list), cleaned (list), total_bundled (int)
+
+    Curated-lock enforcement: a profile whose skills/ directory contains a
+    ``.curated_lock`` file documents a hand-maintained skill set (SOUL.md
+    curated subset). Bulk sync MUST NOT overwrite that intent. When the lock is
+    present and ``force`` is False, sync_skills() is a no-op and returns an
+    empty-result shape with skipped_curated_lock=True (mirroring the
+    ``.no-bundled-skills`` opt-out). The shared ``~/.hermes/skills/`` dir has no
+    lock, so the default profile is unaffected; the guard only bites for named
+    profiles that opted into curation via a ``.curated_lock``.
     """
+    # Curated-lock guard: refuse to bulk-mutate a curated-locked skills dir.
+    if is_curated_locked(force=force):
+        lock = _curated_lock_path()
+        if not quiet:
+            print(
+                f"  (skipped — profile skills dir is curated-locked by {lock}; "
+                "pass --force / --override-curated-lock to bypass)"
+            )
+        logger.warning(
+            "Refusing bundled-skill sync into curated-locked skills dir %s; "
+            "override with --force / --override-curated-lock",
+            lock,
+        )
+        return {
+            "copied": [], "updated": [], "skipped": 0,
+            "user_modified": [], "cleaned": [], "total_bundled": 0,
+            "optional_provenance_backfilled": [], "skipped_curated_lock": True,
+        }
+
     # Opt-out: a profile (named or the default ~/.hermes) that wrote the
     # .no-bundled-skills marker gets zero bundled-skill seeding. Returning the
     # empty-result shape with skipped_opt_out lets callers report "opted out"
@@ -512,6 +656,20 @@ def sync_skills(quiet: bool = False) -> dict:
 
     SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     manifest = _read_manifest()
+    # v2 migration: re-baseline entries computed with the old rglob-all hash
+    # (which included references/ templates/ scripts/ assets/ and excluded dirs)
+    # to the new walk_skill_files-based hash. Without this, every sync would
+    # flag ~35 skills as falsely "user-modified" and block their updates.
+    if not manifest.get("__migrated_v2_hashes"):
+        migrated = _migrate_manifest_hashes(bundled_dir, manifest)
+        if migrated:
+            manifest["__migrated_v2_hashes"] = "1"
+            _write_manifest(manifest)
+            if not quiet:
+                print(
+                    f"  ↻ re-baselined {len(migrated)} skill hashes for the "
+                    f"walk_skill_files refactor"
+                )
     bundled_skills = _discover_bundled_skills(bundled_dir)
     bundled_names = {name for name, _ in bundled_skills}
     suppressed = _read_suppressed_names()
@@ -695,6 +853,8 @@ def sync_skills(quiet: bool = False) -> dict:
 
     # Also copy DESCRIPTION.md files for categories (if not already present)
     for desc_md in bundled_dir.rglob("DESCRIPTION.md"):
+        if is_excluded_skill_path(desc_md):
+            continue
         rel = desc_md.relative_to(bundled_dir)
         dest_desc = SKILLS_DIR / rel
         if not dest_desc.exists():

@@ -1180,7 +1180,7 @@ def create_profile(
     return profile_dir
 
 
-def seed_profile_skills(profile_dir: Path, quiet: bool = False) -> Optional[dict]:
+def seed_profile_skills(profile_dir: Path, quiet: bool = False, *, force: bool = False) -> Optional[dict]:
     """Seed bundled skills into a profile via subprocess.
 
     Uses subprocess because sync_skills() caches HERMES_HOME at module level.
@@ -1190,6 +1190,10 @@ def seed_profile_skills(profile_dir: Path, quiet: bool = False) -> Optional[dict
     --no-skills`` — which writes ``.no-bundled-skills`` to the profile root)
     are skipped and get an empty-result dict so callers can report
     "opted out" instead of "failed".
+
+    ``force`` bypasses a ``.curated_lock`` on the profile's skills dir (passed
+    through to ``sync_skills(force=...)``). Normally a curated-lock makes the
+    subprocess a no-op; pass ``force=True`` only on an explicit user override.
     """
     if has_bundled_skills_opt_out(profile_dir):
         return {
@@ -1202,8 +1206,8 @@ def seed_profile_skills(profile_dir: Path, quiet: bool = False) -> Optional[dict
     try:
         result = subprocess.run(
             [sys.executable, "-c",
-             "import json; from tools.skills_sync import sync_skills; "
-             "r = sync_skills(quiet=True); print(json.dumps(r))"],
+             f"import json; from tools.skills_sync import sync_skills; "
+             f"r = sync_skills(quiet=True, force={force!r}); print(json.dumps(r))"],
             env={**os.environ, "HERMES_HOME": str(profile_dir)},
             cwd=str(project_root),
             capture_output=True, text=True, timeout=60,

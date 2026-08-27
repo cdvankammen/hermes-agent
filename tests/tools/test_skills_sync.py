@@ -1545,3 +1545,102 @@ class TestUpdateBackupRecovery:
             result2 = sync_skills(quiet=True)
         assert "old-skill" in result2["updated"]
         assert result2["user_modified"] == []
+
+
+class TestCuratedLockEnforcement:
+    """Tests for .curated_lock enforcement in sync_skills and restore paths."""
+
+    def test_sync_skills_refuses_when_curated_lock_present(self, tmp_path):
+        """sync_skills() must be a no-op when .curated_lock exists."""
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        import tools.skills_sync as ss
+
+        profile_home = tmp_path / "locked-profile"
+        skills_dir = profile_home / "skills"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / ".curated_lock").write_text("# locked\n")
+
+        token = set_hermes_home_override(str(profile_home))
+        try:
+            result = ss.sync_skills(quiet=True)
+            assert result.get("skipped_curated_lock") is True
+            assert result["copied"] == []
+            assert result["updated"] == []
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_sync_skills_proceeds_with_force_despite_lock(self, tmp_path):
+        """sync_skills(force=True) bypasses the curated lock."""
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        import tools.skills_sync as ss
+
+        profile_home = tmp_path / "locked-profile-force"
+        skills_dir = profile_home / "skills"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / ".curated_lock").write_text("# locked\n")
+
+        token = set_hermes_home_override(str(profile_home))
+        try:
+            # force=True should NOT return skipped_curated_lock
+            result = ss.sync_skills(quiet=True, force=True)
+            assert not result.get("skipped_curated_lock")
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_sync_skills_works_normally_without_lock(self, tmp_path):
+        """sync_skills() works unchanged when no .curated_lock exists."""
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        import tools.skills_sync as ss
+
+        profile_home = tmp_path / "unlocked-profile"
+        skills_dir = profile_home / "skills"
+        skills_dir.mkdir(parents=True)
+        # No .curated_lock
+
+        token = set_hermes_home_override(str(profile_home))
+        try:
+            result = ss.sync_skills(quiet=True)
+            assert not result.get("skipped_curated_lock")
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_restore_official_optional_refuses_when_locked(self, tmp_path):
+        """restore_official_optional_skill(restore=True) refuses on locked dir."""
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        import tools.skills_sync as ss
+
+        profile_home = tmp_path / "locked-restore"
+        skills_dir = profile_home / "skills"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / ".curated_lock").write_text("# locked\n")
+
+        token = set_hermes_home_override(str(profile_home))
+        try:
+            result = ss.restore_official_optional_skill("all", restore=True)
+            assert result.get("skipped_curated_lock") is True
+            assert result["restored"] == []
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_is_curated_locked_helper(self, tmp_path):
+        """is_curated_locked() reflects lock file presence and force param."""
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        import tools.skills_sync as ss
+
+        profile_home = tmp_path / "lock-helper-test"
+        skills_dir = profile_home / "skills"
+        skills_dir.mkdir(parents=True)
+
+        token = set_hermes_home_override(str(profile_home))
+        try:
+            # No lock file -> False
+            assert ss.is_curated_locked() is False
+            assert ss.is_curated_locked(force=True) is False
+
+            # Create lock -> True
+            (skills_dir / ".curated_lock").write_text("# locked\n")
+            assert ss.is_curated_locked() is True
+            # force=True overrides
+            assert ss.is_curated_locked(force=True) is False
+        finally:
+            reset_hermes_home_override(token)
