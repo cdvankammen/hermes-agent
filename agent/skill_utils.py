@@ -40,6 +40,8 @@ EXCLUDED_SKILL_DIRS = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".curator_backups",
+        ".restore-backups",
     )
 )
 
@@ -65,9 +67,27 @@ def is_excluded_skill_path(path) -> bool:
     except AttributeError:
         from pathlib import PurePath
         parts = PurePath(str(path)).parts
-    return any(part in EXCLUDED_SKILL_DIRS for part in parts) or is_skill_support_path(
+    return any(part.lower() in EXCLUDED_SKILL_DIRS for part in parts) or is_skill_support_path(
         path
     )
+
+
+def walk_skill_files(root: Path, *, include_bak: bool = False):
+    """Yield files under *root*, skipping excluded dirs and (by default) .bak files.
+
+    A single shared iterator for every non-SKILL.md scan site so exclusion and
+    backup-filtering behaviour stays consistent across tools. Excluded dirs are
+    pruned via :func:`is_excluded_skill_path`; ``.bak``-suffixed files are
+    skipped unless *include_bak* is True.
+    """
+    for fpath in sorted(root.rglob("*")):
+        if not fpath.is_file():
+            continue
+        if is_excluded_skill_path(fpath):
+            continue
+        if not include_bak and fpath.suffix.lower() == ".bak":
+            continue
+        yield fpath
 
 
 def is_skill_support_path(path) -> bool:
@@ -89,7 +109,7 @@ def is_skill_support_path(path) -> bool:
     # Last component may be a file or candidate skill directory name. Only
     # components before the leaf can be containing support directories.
     for idx, part in enumerate(parts[:-1]):
-        if part not in SKILL_SUPPORT_DIRS or idx == 0:
+        if part.lower() not in SKILL_SUPPORT_DIRS or idx == 0:
             continue
         skill_root = Path(*parts[:idx])
         if (skill_root / "SKILL.md").exists():
@@ -798,8 +818,8 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
         dirs[:] = [
             d
             for d in dirs
-            if d not in EXCLUDED_SKILL_DIRS
-            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+            if d.lower() not in EXCLUDED_SKILL_DIRS
+            and not (has_skill_md and d.lower() in SKILL_SUPPORT_DIRS)
         ]
         if filename in files:
             matches.append(os.path.join(root, filename))

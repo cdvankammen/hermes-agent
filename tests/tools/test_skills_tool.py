@@ -357,6 +357,43 @@ class TestSkillsList:
         assert result["categories"] == ["linked"]
         assert result["skills"][0]["name"] == "knowledge-brain"
 
+    def test_excludes_case_variant_junk_dirs_in_discovery(self, tmp_path):
+        """The PRIMARY skill discovery loop (skills_tool.py:722) must filter
+        junk dirs case-insensitively. A skill dropped under NODE_MODULES/ or
+        .ARCHIVE/ (uppercase) must NOT surface in skills_list(), otherwise junk
+        skills pollute the available-skills index. Support dirs (references/)
+        are intentionally still discoverable."""
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "real-skill")
+
+            # Junk skills inside case-variant EXCLUDED_SKILL_DIRS
+            nm_skill_dir = tmp_path / "NODE_MODULES" / "junk-skill"
+            nm_skill_dir.mkdir(parents=True)
+            (nm_skill_dir / "SKILL.md").write_text(
+                "---\nname: junk-node\n"
+                "description: leaked via NODE_MODULES\n---\n\n# junk\n"
+            )
+
+            archive_skill_dir = tmp_path / ".ARCHIVE" / "junk-skill-2"
+            archive_skill_dir.mkdir(parents=True)
+            (archive_skill_dir / "SKILL.md").write_text(
+                "---\nname: junk-archive\n"
+                "description: leaked via .ARCHIVE\n---\n\n# junk\n"
+            )
+
+            # Support dir must still be listed (sanity control)
+            refs_dir = tmp_path / "real-skill" / "references"
+            refs_dir.mkdir()
+            (refs_dir / "notes.md").write_text("# real notes")
+
+            raw = skills_list()
+        result = json.loads(raw)
+        assert result["success"] is True
+        names = {s["name"] for s in result["skills"]}
+        assert names == {"real-skill"}
+        assert "junk-node" not in names
+        assert "junk-archive" not in names
+
 
 # ---------------------------------------------------------------------------
 # skill_view
@@ -483,6 +520,47 @@ class TestSkillView:
             raw = skill_view("my-skill", file_path="references/nope.md")
         result = json.loads(raw)
         assert result["success"] is False
+
+    def test_view_nonexistent_file_excludes_junk_dirs(self, tmp_path):
+        """Files inside EXCLUDED_SKILL_DIRS (.archive/, node_modules/,
+        __pycache__) must not leak into the available_files listing triggered
+        by a missing file_path.  Support dirs (references/) are intentionally
+        still listed so the user can request them."""
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            skill_dir = _make_skill(tmp_path, "my-skill")
+
+            # Files in EXCLUDED_SKILL_DIRS must NOT appear
+            archive_dir = skill_dir / ".archive"
+            archive_dir.mkdir()
+            (archive_dir / "secret.md").write_text("should never appear")
+
+            nm_dir = skill_dir / "node_modules"
+            nm_dir.mkdir()
+            (nm_dir / "x.js").write_text("should never appear")
+
+            pycache_dir = skill_dir / "__pycache__"
+            pycache_dir.mkdir()
+            (pycache_dir / "mod.pyc").write_text("should never appear")
+
+            # LEGIT files: support dir + top-level
+            refs_dir = skill_dir / "references"
+            refs_dir.mkdir()
+            (refs_dir / "readme.md").write_text("legit content")
+
+            # Trigger the available_files path by requesting a missing file
+            raw = skill_view("my-skill", file_path="references/nope.md")
+
+        result = json.loads(raw)
+        assert result["success"] is False
+        available = json.dumps(result.get("available_files", {}))
+        # Excluded dirs must be filtered
+        assert ".archive" not in available
+        assert "node_modules" not in available
+        assert "__pycache__" not in available
+        assert "secret.md" not in available
+        assert "x.js" not in available
+        # Support dirs + legit files must still be present
+        assert "readme.md" in available
 
     def test_view_shows_linked_files(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):

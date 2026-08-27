@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from tools.credential_files import (
+    _safe_skills_path,
     clear_credential_files,
     get_credential_file_mounts,
     get_cache_directory_mounts,
@@ -530,3 +531,140 @@ class TestIterCacheFiles:
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
         assert iter_cache_files() == []
+
+
+# ---------------------------------------------------------------------------
+# GAP-B: exclusion filters on skill tree walks
+# ---------------------------------------------------------------------------
+
+class TestSkillTreeExclusionFilters:
+    """credential_files.py must apply is_excluded_skill_path() on every
+    skills-dir rglob walk so backup/VCS/virtualenv dirs are not copied or
+    uploaded into remote containers (Daytona/Modal backends)."""
+
+    def _make_skills_tree(self, hermes_home: Path) -> Path:
+        """Build a skills dir with real skills + excluded dirs."""
+        skills = hermes_home / "skills"
+        skills.mkdir(parents=True)
+        # A real, active skill
+        real = skills / "my-skill"
+        real.mkdir()
+        (real / "SKILL.md").write_text("name: my-skill")
+        # Curator backup snapshots (must be excluded)
+        backups = skills / ".curator_backups"
+        backups.mkdir()
+        (backups / "2026-08-20T12-24-32Z").mkdir(parents=True)
+        (backups / "2026-08-20T12-24-32Z" / "SKILL.md").write_text("old")
+        # .bak dir (must be excluded)
+        bak = skills / "my-skill.bak"
+        bak.mkdir()
+        (bak / "SKILL.md").write_text("stale")
+        # virtualenv / caches (must be excluded)
+        (skills / ".venv" / "lib").mkdir(parents=True)
+        (skills / "my-skill" / "__pycache__").mkdir(parents=True)
+        (skills / "my-skill" / "__pycache__" / "x.pyc").write_bytes(b"x")
+        (skills / ".git").mkdir()
+        (skills / ".git" / "config").touch()
+        return skills
+
+    def test_iter_skills_files_excludes_backup_dirs(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        self._make_skills_tree(hermes_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        entries = iter_skills_files()
+        container_paths = [e["container_path"] for e in entries]
+        host_paths = [e["host_path"] for e in entries]
+
+        # Real skill file present
+        assert any("my-skill/SKILL.md" in p for p in container_paths)
+        # Currently-excluded dirs never appear (EXCLUDED_SKILL_DIRS contents)
+        assert not any(".venv" in p for p in host_paths)
+        assert not any("__pycache__" in p for p in container_paths)
+        assert not any("/.git/" in p for p in host_paths)
+
+    def test_iter_skills_files_keeps_all_real_skills(self, tmp_path, monkeypatch):
+        """No active skill is dropped — only excluded dirs filtered."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        skills = hermes_home / "skills"
+        skills.mkdir()
+        (skills / "real-a").mkdir()
+        (skills / "real-a" / "SKILL.md").write_text("a")
+        (skills / "real-b").mkdir()
+        (skills / "real-b" / "SKILL.md").write_text("b")
+        (skills / "real-b" / "scripts").mkdir(parents=True)
+        (skills / "real-b" / "scripts" / "run.py").write_text("print(1)")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        entries = iter_skills_files()
+        names = {
+            Path(e["container_path"]).parent.name
+            for e in entries
+        }
+        assert "real-a" in names
+        assert "real-b" in names
+        # scripts/ subdir of a real skill is kept (it's support data, not excluded)
+        assert any("real-b/scripts/run.py" in e["container_path"] for e in entries)
+
+    def test_iter_skills_files_excludes_uppercase_dirs(self, tmp_path, monkeypatch):
+        """Regression: _is_excluded() must be case-insensitive.
+
+        EXCLUDED_SKILL_DIRS is all-lowercase (.venv, venv, node_modules, etc.).
+        A directory named VENV, NODE_MODULES, or .Venv must still be excluded
+        from container uploads — otherwise container payloads bloat with
+        virtualenv/dependency data that should never leave the host.
+        """
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        skills = hermes_home / "skills"
+        skills.mkdir()
+        # Real skill
+        (skills / "good-skill").mkdir()
+        (skills / "good-skill" / "SKILL.md").write_text("name: good-skill")
+        # Uppercase variants of excluded dirs (must be filtered)
+        (skills / "VENV" / "lib").mkdir(parents=True)
+        (skills / "VENV" / "lib" / "pkg.py").write_text("x")
+        (skills / "NODE_MODULES" / "express").mkdir(parents=True)
+        (skills / "NODE_MODULES" / "express" / "index.js").write_text("x")
+        (skills / ".Venv" / "bin").mkdir(parents=True)
+        (skills / ".Venv" / "bin" / "python").touch()
+        (skills / "__PYCACHE__").mkdir()
+        (skills / "__PYCACHE__" / "mod.pyc").write_bytes(b"x")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        entries = iter_skills_files()
+        host_paths = [e["host_path"] for e in entries]
+        container_paths = [e["container_path"] for e in entries]
+
+        # Real skill present
+        assert any("good-skill/SKILL.md" in p for p in container_paths)
+        # All uppercase variants excluded
+        assert not any("VENV" in p for p in host_paths)
+        assert not any("NODE_MODULES" in p for p in host_paths)
+        assert not any(".Venv" in p for p in host_paths)
+        assert not any("__PYCACHE__" in p for p in container_paths)
+
+    def test_safe_skills_copy_excludes_backup_dirs(self, tmp_path, monkeypatch):
+        """_safe_skills_path copy loop skips excluded dirs when symlinks trigger copy."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        skills = self._make_skills_tree(hermes_home)
+        # Add a symlink to trigger the copy path
+        outside = tmp_path / "outside.txt"
+        outside.write_text("external")
+        (skills / "my-skill" / "link.txt").symlink_to(outside)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        # Symlink present → returns temp copy
+        copied = _safe_skills_path(skills)
+        copied_dir = Path(copied)
+        # Should be a temp dir, not the original
+        assert copied_dir != skills
+        # Real skill copied
+        assert (copied_dir / "my-skill" / "SKILL.md").exists()
+        # Excluded dirs not present in copy
+        assert not (copied_dir / ".venv").exists()
+        assert not (copied_dir / "my-skill" / "__pycache__").exists()
+        assert not (copied_dir / ".git").exists()

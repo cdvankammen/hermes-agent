@@ -13,6 +13,7 @@ from agent.skill_utils import (
     resolve_skill_config_values,
     skill_matches_platform,
     skill_matches_platform_list,
+    walk_skill_files,
 )
 
 
@@ -239,6 +240,44 @@ def test_iter_skill_index_files_keeps_support_named_categories(tmp_path):
     assert is_excluded_skill_path(scripts_skill / "SKILL.md") is False
 
 
+def test_is_excluded_skill_path_is_case_insensitive(tmp_path):
+    """APFS is case-insensitive: a dir like `.GIT` on disk must still be excluded.
+
+    Regression: the original check used `part in EXCLUDED_SKILL_DIRS` which is
+    case-sensitive, so files inside `.GIT`, `NODE_MODULES`, `Venv`, `.BAK`-suffixed
+    files, and `.__PYCACHE__` were incorrectly INCLUDED in scans.
+    """
+    # Uppercase variants of excluded dirs — exist on disk on case-insensitive FS.
+    for dirname in (".GIT", "NODE_MODULES", "Venv", "__PYCACHE__"):
+        holder = tmp_path / dirname / "sub"
+        holder.mkdir(parents=True)
+        (holder / "SKILL.md").write_text("---\nname: ghost\n---\n", encoding="utf-8")
+        assert is_excluded_skill_path(holder / "SKILL.md") is True
+
+    # .bak-suffixed SKILL.md through walk_skill_files must be skipped (case-insensitive).
+    bak = tmp_path / "real-skill"
+    bak.mkdir()
+    (bak / "SKILL.md").write_text("---\nname: real\n---\n", encoding="utf-8")
+    (bak / "NOTES.MD.BAK").write_text("old", encoding="utf-8")
+    walked = list(walk_skill_files(tmp_path))
+    assert (bak / "NOTES.MD.BAK") not in walked
+    assert (bak / "SKILL.md") in walked
+
+
+def test_iter_skill_index_files_case_insensitive_exclusion(tmp_path):
+    """iter_skill_index_files must prune case-variant excluded dirs too."""
+    real = tmp_path / "umbrella"
+    real.mkdir()
+    (real / "SKILL.md").write_text("---\nname: umbrella\n---\n", encoding="utf-8")
+
+    ghost = real / ".GIT" / "sub"
+    ghost.mkdir(parents=True)
+    (ghost / "SKILL.md").write_text("---\nname: ghost\n---\n", encoding="utf-8")
+
+    found = list(iter_skill_index_files(tmp_path, "SKILL.md"))
+    assert found == [real / "SKILL.md"]
+
+
 # ── skill_matches_platform on Termux ──────────────────────────────────────
 
 
@@ -386,3 +425,67 @@ class TestNormalizeSkillLookupName:
         monkeypatch.setattr("agent.skill_utils.get_skills_dir", lambda: tmp_path / "skills")
         outside = str(tmp_path / "outside" / "skill")
         assert normalize_skill_lookup_name(outside) == outside
+
+
+# ── .curator_backups directory exclusion ─────────────────────────────────
+
+
+def test_curator_backups_excluded(tmp_path):
+    """Regression: .curator_backups must be in EXCLUDED_SKILL_DIRS.
+
+    Prevents a latent rglob leak where a SKILL.md dropped into
+    .curator_backups/ would enter the active index.
+    """
+    skill = tmp_path / ".curator_backups" / "some-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: backup-skill\n---\n", encoding="utf-8")
+    assert is_excluded_skill_path(skill) is True
+
+
+def test_curator_backups_in_excluded_dirs_frozenset():
+    """Sanity: the frozenset itself lists .curator_backups."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS
+
+    assert ".curator_backups" in EXCLUDED_SKILL_DIRS
+
+
+def test_curator_backups_subdir_leak(tmp_path):
+    """Subdirectory under .curator_backups is also excluded.
+
+    .rollback-staging-* and date-stamped snapshot dirs both live under
+    .curator_backups/. A SKILL.md in a nested subdir must be caught.
+    """
+    skill = (
+        tmp_path
+        / ".curator_backups"
+        / "2026-08-26T12-00-00Z"
+        / "skills"
+        / "old-skill"
+        / "SKILL.md"
+    )
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: nested-phantom\n---\n", encoding="utf-8")
+    assert is_excluded_skill_path(skill) is True
+
+
+# ── .restore-backups directory exclusion ─────────────────────────────────
+
+
+def test_restore_backups_excluded(tmp_path):
+    """Regression: .restore-backups must be in EXCLUDED_SKILL_DIRS.
+
+    .restore-backups is created by tools/skills_sync.py during official
+    optional skill restoration. Without this exclusion a restored skill's
+    SKILL.md would leak into the active index.
+    """
+    skill = tmp_path / ".restore-backups" / "some-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: restored-phantom\n---\n", encoding="utf-8")
+    assert is_excluded_skill_path(skill) is True
+
+
+def test_restore_backups_in_excluded_dirs_frozenset():
+    """Sanity: the frozenset itself lists .restore-backups."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS
+
+    assert ".restore-backups" in EXCLUDED_SKILL_DIRS

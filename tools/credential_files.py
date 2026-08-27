@@ -28,6 +28,41 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from hermes_cli.config import cfg_get
 
+# Lazy import to avoid circular dependency at module load time.
+# agent.skill_utils is always available in the Hermes agent codebase.
+_excluded_dirs = None
+
+
+def _get_excluded_dirs():
+    """Return EXCLUDED_SKILL_DIRS frozenset, importing lazily.
+
+    NOTE: We intentionally use EXCLUDED_SKILL_DIRS (the raw frozenset) rather
+    than is_excluded_skill_path(), because the latter also filters support
+    dirs (scripts/, templates/, references/, assets/) under skill roots.
+    Those support files MUST be uploaded to remote containers so the agent
+    can execute them — only VCS, venv, cache, and backup dirs should be
+    excluded from container uploads.
+    """
+    global _excluded_dirs
+    if _excluded_dirs is None:
+        try:
+            from agent.skill_utils import EXCLUDED_SKILL_DIRS
+            _excluded_dirs = EXCLUDED_SKILL_DIRS
+        except ImportError:
+            _excluded_dirs = frozenset()
+    return _excluded_dirs
+
+
+def _is_excluded(path):
+    """True if any component of *path* is in EXCLUDED_SKILL_DIRS."""
+    excluded = _get_excluded_dirs()
+    try:
+        parts = path.parts
+    except AttributeError:
+        from pathlib import PurePath
+        parts = PurePath(str(path)).parts
+    return any(part.lower() in excluded for part in parts)
+
 logger = logging.getLogger(__name__)
 
 # Session-scoped list of credential files to mount.
@@ -252,7 +287,10 @@ def _safe_skills_path(skills_dir: Path) -> str:
     """Return *skills_dir* if symlink-free, else a sanitized temp copy."""
     global _safe_skills_tempdir
 
-    symlinks = [p for p in skills_dir.rglob("*") if p.is_symlink()]
+    symlinks = [
+        p for p in skills_dir.rglob("*")
+        if p.is_symlink() and not _is_excluded(p)
+    ]
     if not symlinks:
         return str(skills_dir)
 
@@ -273,6 +311,8 @@ def _safe_skills_path(skills_dir: Path) -> str:
 
     for item in skills_dir.rglob("*"):
         if item.is_symlink():
+            continue
+        if _is_excluded(item):
             continue
         rel = item.relative_to(skills_dir)
         target = safe_dir / rel
@@ -310,6 +350,8 @@ def iter_skills_files(
         for item in skills_dir.rglob("*"):
             if item.is_symlink() or not item.is_file():
                 continue
+            if _is_excluded(item):
+                continue
             rel = item.relative_to(skills_dir)
             result.append({
                 "host_path": str(item),
@@ -325,6 +367,8 @@ def iter_skills_files(
             container_root = f"{container_base.rstrip('/')}/external_skills/{idx}"
             for item in ext_dir.rglob("*"):
                 if item.is_symlink() or not item.is_file():
+                    continue
+                if _is_excluded(item):
                     continue
                 rel = item.relative_to(ext_dir)
                 result.append({

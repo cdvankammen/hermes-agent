@@ -82,6 +82,7 @@ from hermes_cli.config import cfg_get
 from utils import env_var_enabled
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
+    is_excluded_skill_path as _is_excluded_skill_path,
     is_skill_support_path as _is_skill_support_path,
 )
 
@@ -719,7 +720,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     # dirs_to_scan already resolved above for the signature.
     for scan_dir in dirs_to_scan:
         for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
-            if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
+            if _is_excluded_skill_path(skill_md):
                 continue
 
             skill_dir = skill_md.parent
@@ -1330,7 +1331,7 @@ def skill_view(
                 # Scan for all readable files (skip .bak backups and excluded dirs)
                 for f in skill_dir.rglob("*"):
                     if f.is_file() and f.name != "SKILL.md" and f.suffix.lower() != ".bak":
-                        if any(part in _EXCLUDED_SKILL_DIRS for part in f.parts):
+                        if any(part.lower() in _EXCLUDED_SKILL_DIRS for part in f.parts):
                             continue
                         rel = str(f.relative_to(skill_dir))
                         if rel.startswith("references/"):
@@ -1442,7 +1443,7 @@ def skill_view(
             if assets_dir.exists():
                 for f in assets_dir.rglob("*"):
                     if f.is_file() and f.suffix.lower() != ".bak":
-                        if any(part in _EXCLUDED_SKILL_DIRS for part in f.parts):
+                        if any(part.lower() in _EXCLUDED_SKILL_DIRS for part in f.parts):
                             continue
                         asset_files.append(str(f.relative_to(skill_dir)))
 
