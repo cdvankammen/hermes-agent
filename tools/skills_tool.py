@@ -1327,9 +1327,11 @@ def skill_view(
                     "other": [],
                 }
 
-                # Scan for all readable files
+                # Scan for all readable files (skip .bak backups and excluded dirs)
                 for f in skill_dir.rglob("*"):
-                    if f.is_file() and f.name != "SKILL.md":
+                    if f.is_file() and f.name != "SKILL.md" and f.suffix.lower() != ".bak":
+                        if any(part in _EXCLUDED_SKILL_DIRS for part in f.parts):
+                            continue
                         rel = str(f.relative_to(skill_dir))
                         if rel.startswith("references/"):
                             available_files["references"].append(rel)
@@ -1439,7 +1441,9 @@ def skill_view(
             assets_dir = skill_dir / "assets"
             if assets_dir.exists():
                 for f in assets_dir.rglob("*"):
-                    if f.is_file():
+                    if f.is_file() and f.suffix.lower() != ".bak":
+                        if any(part in _EXCLUDED_SKILL_DIRS for part in f.parts):
+                            continue
                         asset_files.append(str(f.relative_to(skill_dir)))
 
             scripts_dir = skill_dir / "scripts"
