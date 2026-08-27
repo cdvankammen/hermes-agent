@@ -15078,6 +15078,7 @@ def _disable_unselected_skills(profile_dir: Path, keep: List[str]) -> int:
     """
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    from agent.skill_utils import is_excluded_skill_path
 
     keep_set = {s.strip() for s in keep if s and s.strip()}
     disabled_count = 0
@@ -15087,6 +15088,8 @@ def _disable_unselected_skills(profile_dir: Path, keep: List[str]) -> int:
         skills_root = profile_dir / "skills"
         if skills_root.is_dir():
             for md in skills_root.rglob("SKILL.md"):
+                if is_excluded_skill_path(md):
+                    continue
                 installed.append(md.parent.name)
         cfg = load_config()
         disabled = get_disabled_skills(cfg)
