@@ -977,6 +977,45 @@ class TestSyncSkills:
             assert "new-skill" in result2["copied"]
             assert (skills_dir / "category" / "new-skill" / "SKILL.md").exists()
 
+    def test_description_md_in_support_dir_not_copied_when_already_synced(self, tmp_path):
+        """DESCRIPTION.md inside SKILL_SUPPORT_DIRS must NOT be copied by the
+        rglob('DESCRIPTION.md') loop when the skill is already synced (hash
+        match, copytree skipped). Exercises the is_skill_support_path branch
+        of is_excluded_skill_path — the conditional path that only excludes
+        when the parent dir has SKILL.md.
+
+        On fresh install, shutil.copytree copies the entire skill tree
+        including support dirs, so the file exists via that path. This test
+        targets the post-install sync where copytree is skipped and only the
+        rglob loop could place a new DESCRIPTION.md.
+        """
+        bundled = self._setup_bundled(tmp_path)
+        # Add DESCRIPTION.md inside references/ in bundled ONLY
+        skill_dir = bundled / "category" / "new-skill"
+        (skill_dir / "references" / "old-version").mkdir(parents=True)
+        (skill_dir / "references" / "old-version" / "DESCRIPTION.md").write_text("Legacy")
+
+        skills_dir = tmp_path / "user_skills"
+        # Pre-create dest as already-synced (matching hash, no support dir)
+        user_skill = skills_dir / "category" / "new-skill"
+        user_skill.mkdir(parents=True)
+        (user_skill / "SKILL.md").write_text("# New")
+        (user_skill / "main.py").write_text("print(1)")
+        origin_hash = _dir_hash(user_skill)
+        manifest_file = skills_dir / ".bundled_manifest"
+        manifest_file.write_text(f"new-skill:{origin_hash}\n")
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            result = sync_skills(quiet=True)
+
+        # Skill was already in sync — skipped, not copied or updated
+        assert result["skipped"] >= 1
+        # The rglob guard must prevent the support-dir DESCRIPTION.md from
+        # being placed as a standalone category description
+        assert not (skills_dir / "category" / "new-skill" / "references" / "old-version" / "DESCRIPTION.md").exists()
+        # Category-level DESCRIPTION.md still copies normally
+        assert (skills_dir / "category" / "DESCRIPTION.md").exists()
+
     def test_failed_update_does_not_destroy_user_copy(self, tmp_path):
         """If copytree fails during update, the user's existing copy must survive."""
         bundled = self._setup_bundled(tmp_path)
