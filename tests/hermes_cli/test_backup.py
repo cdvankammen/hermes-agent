@@ -185,6 +185,41 @@ class TestShouldExclude:
         from hermes_cli.backup import _should_exclude
         assert not _should_exclude(Path("skills/my-skill/venv-notes.md"))
         assert not _should_exclude(Path("memories/cache.json"))
+    @pytest.mark.parametrize("upper_rel", [
+        ".GIT/HEAD",
+        ".GIT/objects/abc",
+        ".VENV/lib/python3.12/site-packages/mod.py",
+        "plugins/p/.VENV/bin/python",
+        "NODE_MODULES/express/index.js",
+        "plugins/p/NODE_MODULES/lodash/package.json",
+        "__PYCACHE__/mod.cpython-312.pyc",
+        "plugins/p/__PYCACHE__/util.cpython-311.pyc",
+        ".CACHE/uv/wheels/abc.whl",
+        ".TOX/py312/log.txt",
+        ".NOX/tests/bin/pytest",
+        ".PYTEST_CACHE/v/cache/lastfailed",
+        ".MYPY_CACHE/3.12/agent.meta.json",
+        ".RUFF_CACHE/0.4.0/abc",
+    ])
+    def test_excludes_uppercase_variants_of_dirs(self, upper_rel):
+        """macOS APFS is case-insensitive by default, so directories can exist
+        with uppercase names like .GIT, .VENV, NODE_MODULES. The exclusion
+        logic must use case-insensitive comparison to prune them."""
+        from hermes_cli.backup import _should_exclude
+        assert _should_exclude(Path(upper_rel)), f"Expected {upper_rel} to be excluded"
+
+    def test_excludes_mixed_case_hermes_agent_at_root(self):
+        """HERMES-AGENT or Hermes-Agent at root level should be excluded."""
+        from hermes_cli.backup import _should_exclude
+        assert _should_exclude(Path("HERMES-AGENT/run_agent.py"))
+        assert _should_exclude(Path("Hermes-Agent/config.yaml"))
+
+    def test_preserves_nested_mixed_case_hermes_agent(self):
+        """Nested hermes-agent dirs (even with mixed case) must NOT be excluded."""
+        from hermes_cli.backup import _should_exclude
+        assert not _should_exclude(Path("skills/autonomous-ai-agents/HERMES-AGENT/SKILL.md"))
+        assert not _should_exclude(Path("skills/my-skill/Hermes-Agent/README.md"))
+
 
 # ---------------------------------------------------------------------------
 # Backup tests
@@ -224,6 +259,51 @@ class TestBackup:
             assert "logs/agent.log" in names
             # Skins
             assert "skins/cyber.yaml" in names
+    def test_excludes_uppercase_dir_variants_in_backup(self, tmp_path, monkeypatch):
+        """Integration test: real uppercase directory names on disk must be
+        pruned by the backup walk. macOS APFS is case-insensitive by default,
+        so .GIT, .VENV, NODE_MODULES etc. can exist and must be excluded."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+
+        # Create uppercase variants that should NOT appear in the backup
+        upper_git = hermes_home / "plugins" / "p" / ".GIT" / "objects"
+        upper_git.mkdir(parents=True)
+        (upper_git / "abc").write_bytes(b"\x00")
+
+        upper_venv = hermes_home / "plugins" / "p" / ".VENV" / "lib"
+        upper_venv.mkdir(parents=True)
+        (upper_venv / "mod.py").write_text("# mod\n")
+
+        upper_nm = hermes_home / "plugins" / "p" / "NODE_MODULES" / "express"
+        upper_nm.mkdir(parents=True)
+        (upper_nm / "index.js").write_text("// express\n")
+
+        upper_cache = hermes_home / ".CACHE" / "uv" / "wheels"
+        upper_cache.mkdir(parents=True)
+        (upper_cache / "abc.whl").write_bytes(b"\x00")
+
+        upper_pycache = hermes_home / "skills" / "my-skill" / "__PYCACHE__"
+        upper_pycache.mkdir(parents=True)
+        (upper_pycache / "mod.cpython-312.pyc").write_bytes(b"\x00")
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = tmp_path / "backup.zip"
+        from hermes_cli.backup import run_backup
+        run_backup(Namespace(output=str(out_zip)))
+
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = zf.namelist()
+        leaked = [n for n in names if any(
+            u in n for u in [".GIT", ".VENV", "NODE_MODULES", ".CACHE", "__PYCACHE__"]
+        )]
+        assert leaked == [], f"uppercase dirs leaked into backup: {leaked}"
+        # Real data still present
+        assert "skills/my-skill/SKILL.md" in names
+        assert "config.yaml" in names
 
     def test_db_snapshots_staged_beside_output_zip(self, tmp_path, monkeypatch):
         """SQLite staging temp files must be created on the output zip's

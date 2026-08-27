@@ -197,12 +197,12 @@ def _iter_external_files(base: Path) -> List[Path]:
         return files
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dp = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d not in _EXCLUDED_DIRS]
+        dirnames[:] = [d for d in dirnames if d.lower() not in _EXCLUDED_DIRS]
         for fname in filenames:
             fpath = dp / fname
             if fpath.is_symlink():
                 continue
-            if fpath.name in _EXCLUDED_NAMES or fpath.name.endswith(_EXCLUDED_SUFFIXES):
+            if fpath.name.lower() in _EXCLUDED_NAMES or fpath.name.lower().endswith(_EXCLUDED_SUFFIXES):
                 continue
             files.append(fpath)
     return files
@@ -213,21 +213,21 @@ def _should_exclude(rel_path: Path) -> bool:
     parts = rel_path.parts
 
     for part in parts:
-        if part not in _EXCLUDED_DIRS:
+        if part.lower() not in _EXCLUDED_DIRS:
             continue
         # ``hermes-agent`` only matches at the root level (first component).
         # Nested directories with the same name — e.g.
         # ``skills/autonomous-ai-agents/hermes-agent/`` — must be preserved.
-        if part == "hermes-agent" and part != parts[0]:
+        if part.lower() == "hermes-agent" and part != parts[0]:
             continue
         return True
 
     name = rel_path.name
 
-    if name in _EXCLUDED_NAMES:
+    if name.lower() in _EXCLUDED_NAMES:
         return True
 
-    if name.endswith(_EXCLUDED_SUFFIXES):
+    if name.lower().endswith(_EXCLUDED_SUFFIXES):
         return True
 
     return False
@@ -331,7 +331,7 @@ def run_backup(args) -> None:
         orig_dirnames = dirnames[:]
         dirnames[:] = [
             d for d in dirnames
-            if d not in _EXCLUDED_DIRS or (d == "hermes-agent" and not is_root)
+            if d.lower() not in _EXCLUDED_DIRS or (d.lower() == "hermes-agent" and not is_root)
         ]
         for removed in set(orig_dirnames) - set(dirnames):
             skipped_dirs.add(str(rel_dir / removed))
@@ -599,7 +599,7 @@ def run_import(args) -> None:
                     with zf.open(member) as src, open(target, "wb") as dst:
                         dst.write(src.read())
                     # External provider configs commonly hold credentials.
-                    if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
+                    if target.suffix.lower() in {".json", ".env", ".conf"} or target.name.lower() in _SECRET_FILE_NAMES:
                         try:
                             os.chmod(target, 0o600)
                         except OSError:
@@ -627,7 +627,7 @@ def run_import(args) -> None:
             # reconciler on the target and disconnects hosted instances from the
             # Nous portal. Matched by basename so both the root profile and
             # named profiles (profiles/<name>/gateway_state.json) are covered.
-            if Path(rel).name in _IMPORT_SKIP_NAMES:
+            if Path(rel).name.lower() in _IMPORT_SKIP_NAMES:
                 skipped_runtime.append(rel)
                 continue
 
@@ -644,7 +644,7 @@ def run_import(args) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(member) as src, open(target, "wb") as dst:
                     dst.write(src.read())
-                if target.name in _SECRET_FILE_NAMES:
+                if target.name.lower() in _SECRET_FILE_NAMES:
                     os.chmod(target, 0o600)
                 restored += 1
             except (PermissionError, OSError) as exc:
@@ -1157,7 +1157,7 @@ def _write_full_zip_backup(out_path: Path, hermes_root: Path) -> Optional[Path]:
         for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
             dp = Path(dirpath)
             # Prune excluded directories in-place so os.walk doesn't descend
-            dirnames[:] = [d for d in dirnames if d not in _EXCLUDED_DIRS]
+            dirnames[:] = [d for d in dirnames if d.lower() not in _EXCLUDED_DIRS]
 
             for fname in filenames:
                 fpath = dp / fname
