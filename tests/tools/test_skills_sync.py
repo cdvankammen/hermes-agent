@@ -109,6 +109,79 @@ class TestDirHash:
         h = _dir_hash(tmp_path / "nope")
         assert isinstance(h, str)  # returns hash of empty content
 
+    def test_excludes_support_dirs_and_pycache(self, tmp_path):
+        """_dir_hash should skip references/, templates/, scripts/, assets/
+        and __pycache__/ inside a skill root that contains SKILL.md."""
+        from tools.skills_sync import _dir_hash_legacy
+
+        d = tmp_path / "my-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text("# Skill")
+        # Support dir content — should be excluded
+        ref_dir = d / "references"
+        ref_dir.mkdir()
+        (ref_dir / "guide.md").write_text("reference")
+        tpl_dir = d / "templates"
+        tpl_dir.mkdir()
+        (tpl_dir / "t.html").write_text("template")
+        scripts_dir = d / "scripts"
+        scripts_dir.mkdir()
+        (scripts_dir / "run.py").write_text("import os")
+        cache_dir = scripts_dir / "__pycache__"
+        cache_dir.mkdir()
+        (cache_dir / "run.cpython-311.pyc").write_bytes(b"\x00pyc")
+        # Non-support content — should be included
+        (d / "config.yaml").write_text("key: val")
+
+        new_hash = _dir_hash(d)
+        old_hash = _dir_hash_legacy(d)
+        assert new_hash != old_hash, (
+            "legacy and new hashes should differ for skills with support dirs"
+        )
+
+    def test_same_hash_for_skills_without_support_dirs(self, tmp_path):
+        """_dir_hash and _dir_hash_legacy should agree when no support dirs."""
+        from tools.skills_sync import _dir_hash_legacy
+
+        d = tmp_path / "lean-skill"
+        d.mkdir()
+        (d / "SKILL.md").write_text("# Lean")
+        (d / "code.py").write_text("x = 1")
+        assert _dir_hash(d) == _dir_hash_legacy(d)
+
+
+class TestManifestMigration:
+    def test_migrate_rebaselines_old_hashes(self, tmp_path):
+        from tools.skills_sync import _dir_hash_legacy, _migrate_manifest_hashes
+
+        # Set up a bundled skill with support-dir content
+        bundled = tmp_path / "skills" / "cat" / "test-skill"
+        bundled.mkdir(parents=True)
+        (bundled / "SKILL.md").write_text("# Test")
+        (bundled / "references").mkdir(parents=True)
+        (bundled / "references" / "extra.md").write_text("ref")
+
+        # Manifest has the OLD (legacy) hash
+        legacy = _dir_hash_legacy(bundled)
+        manifest = {"test-skill": legacy}
+        migrated = _migrate_manifest_hashes(tmp_path / "skills", manifest)
+
+        assert "test-skill" in migrated
+        from tools.skills_sync import _dir_hash
+        assert manifest["test-skill"] == _dir_hash(bundled)
+
+    def test_migrate_skips_already_baselined(self, tmp_path):
+        from tools.skills_sync import _dir_hash, _dir_hash_legacy, _migrate_manifest_hashes
+
+        bundled = tmp_path / "skills" / "cat" / "test-skill"
+        bundled.mkdir(parents=True)
+        (bundled / "SKILL.md").write_text("# Test")
+
+        # Manifest already has the new hash
+        manifest = {"test-skill": _dir_hash(bundled)}
+        migrated = _migrate_manifest_hashes(tmp_path / "skills", manifest)
+        assert migrated == []
+
 
 class TestDiscoverBundledSkills:
     def test_finds_skills_with_skill_md(self, tmp_path):
@@ -453,6 +526,36 @@ class TestSyncSkills:
         assert (skills_dir / "category" / "new-skill" / "SKILL.md").exists()
         assert (skills_dir / "old-skill" / "SKILL.md").exists()
         assert (skills_dir / "category" / "DESCRIPTION.md").exists()
+
+    def test_description_md_excluded_dirs_not_copied(self, tmp_path):
+        """A DESCRIPTION.md sitting inside an excluded dir (e.g. .archive/ or
+        references/) must NOT be copied to the destination — the guard at
+        skills_sync.py:702-704 (`if is_excluded_skill_path(desc_md): continue`)
+        is the only thing standing between a stale archived package's
+        DESCRIPTION.md and a silent overwrite of the live category doc.
+        """
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+
+        # Planted inside excluded dirs: both must be skipped by the guard.
+        # .archive and node_modules are both in EXCLUDED_SKILL_DIRS.
+        archived_desc = bundled / "category" / ".archive" / "DESCRIPTION.md"
+        archived_desc.parent.mkdir(parents=True, exist_ok=True)
+        archived_desc.write_text("STALE archived category doc")
+        node_mods_desc = bundled / "category" / "node_modules" / "DESCRIPTION.md"
+        node_mods_desc.parent.mkdir(parents=True, exist_ok=True)
+        node_mods_desc.write_text("STALE node_modules category doc")
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            result = sync_skills(quiet=True)
+
+        # Positive case still holds: the real category DESCRIPTION.md is copied.
+        assert (skills_dir / "category" / "DESCRIPTION.md").exists()
+        assert (skills_dir / "category" / "DESCRIPTION.md").read_text() == "Category desc"
+        # Excluded DESCRIPTION.md files are NOT copied to the destination.
+        assert not (skills_dir / "category" / ".archive" / "DESCRIPTION.md").exists()
+        assert not (skills_dir / "category" / "node_modules" / "DESCRIPTION.md").exists()
 
     def test_fresh_install_records_origin_hashes(self, tmp_path):
         """After fresh install, manifest should have v2 format with hashes."""
