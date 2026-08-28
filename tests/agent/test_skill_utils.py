@@ -489,3 +489,187 @@ def test_restore_backups_in_excluded_dirs_frozenset():
     from agent.skill_utils import EXCLUDED_SKILL_DIRS
 
     assert ".restore-backups" in EXCLUDED_SKILL_DIRS
+
+
+# ── walk_skills_safe: cycle detection + containment ──────────────────────
+
+
+def test_walk_skills_safe_basic(tmp_path):
+    """walk_skills_safe yields SKILL.md files like os.walk would."""
+    from agent.skill_utils import walk_skills_safe
+
+    skill = tmp_path / "my-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: my-skill\n---\n", encoding="utf-8")
+
+    roots = [r for r, _, _ in walk_skills_safe(tmp_path)]
+    assert len(roots) >= 1
+    # Should find the skill directory
+    assert any("my-skill" in str(r) for r in roots)
+
+
+def test_walk_skills_safe_cycle_detection(tmp_path):
+    """Symlink cycle must not cause infinite loop."""
+    import os
+    from agent.skill_utils import walk_skills_safe
+
+    # Create a -> b -> a cycle (all inside skills dir)
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "SKILL.md").write_text("---\nname: a\n---\n")
+    (dir_b / "SKILL.md").write_text("---\nname: b\n---\n")
+
+    # Create cycle: a/link_to_b -> b, b/link_to_a -> a
+    try:
+        os.symlink(dir_b, dir_a / "link_to_b")
+        os.symlink(dir_a, dir_b / "link_to_a")
+    except OSError:
+        return  # symlinks not supported on this platform
+
+    # Must complete without hanging; each dir visited at most once
+    visited = []
+    for root, dirs, files in walk_skills_safe(tmp_path):
+        visited.append(str(root))
+        if len(visited) > 100:
+            raise AssertionError("Cycle not detected — walk exceeded 100 iterations")
+
+    # At least the root and one real dir should be visited
+    assert len(visited) >= 2, f"Expected >=2 directories, got {len(visited)}: {visited}"
+
+
+def test_walk_skills_safe_containment(tmp_path):
+    """Symlink escaping skills_dir must be pruned."""
+    import os
+    from agent.skill_utils import walk_skills_safe
+
+    # Create skills_dir with a symlink pointing OUTSIDE
+    skills_dir = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    skills_dir.mkdir()
+    outside.mkdir()
+
+    # Real skill inside skills_dir
+    (skills_dir / "real-skill" / "SKILL.md").parent.mkdir(parents=True)
+    (skills_dir / "real-skill" / "SKILL.md").write_text("---\nname: real\n---\n")
+
+    # Phony skill outside, linked into skills_dir
+    (outside / "SKILL.md").write_text("---\nname: escaped\n---\n")
+
+    try:
+        os.symlink(outside, skills_dir / "escape_link")
+    except OSError:
+        return
+
+    # The escaped SKILL.md must NOT appear
+    found_files = []
+    found_roots = []
+    for root, dirs, files in walk_skills_safe(skills_dir):
+        found_roots.append(str(root))
+        found_files.extend(files)
+
+    # Must find exactly 1 SKILL.md (from real-skill), NOT 2 (escaped would add second)
+    assert found_files.count("SKILL.md") == 1, (
+        f"Expected 1 SKILL.md (real-skill only), got {found_files.count('SKILL.md')}"
+    )
+    # Real skill should still be found
+    assert any("real-skill" in str(r) for r in found_roots), "Real skill was pruned by mistake"
+
+
+def test_walk_skills_safe_containment_sibling_prefix(tmp_path):
+    """Sibling dir sharing skills_dir prefix must NOT bypass containment guard.
+
+    Regression for: str('/tmp/TMP/skills-evil').startswith('/tmp/TMP/skills') == True
+    The naive startswith check allowed escape via a sibling whose name shares the
+    skills_dir prefix. Fix: require exact match OR prefix + os.sep boundary.
+    """
+    import os
+    from agent.skill_utils import walk_skills_safe
+
+    skills_dir = tmp_path / "skills"
+    skills_evil = tmp_path / "skills-evil"  # sibling sharing 'skills' prefix
+    skills_dir.mkdir()
+    skills_evil.mkdir()
+
+    # Real skill inside skills_dir
+    (skills_dir / "real-skill" / "SKILL.md").parent.mkdir(parents=True)
+    (skills_dir / "real-skill" / "SKILL.md").write_text("---\nname: real\n---\n")
+
+    # Phony skill in sibling dir, linked into skills_dir
+    (skills_evil / "SKILL.md").write_text("---\nname: escaped-via-prefix\n---\n")
+
+    try:
+        os.symlink(skills_evil, skills_dir / "evil_link")
+    except OSError:
+        return
+
+    found_files = []
+    for root, dirs, files in walk_skills_safe(skills_dir):
+        found_files.extend(files)
+
+    # Must find exactly 1 SKILL.md (real-skill only), NOT 2
+    assert found_files.count("SKILL.md") == 1, (
+        f"Sibling-prefix escape: expected 1 SKILL.md, got {found_files.count('SKILL.md')}"
+    )
+
+
+def test_walk_skills_safe_excludes_support_dirs(tmp_path):
+    """references/templates/assets/scripts are excluded when parent has SKILL.md."""
+    from agent.skill_utils import walk_skills_safe
+
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: my-skill\n---\n")
+
+    # Create support dir with its own SKILL.md (should be excluded)
+    refs = skill_dir / "references" / "old-skill"
+    refs.mkdir(parents=True)
+    (refs / "SKILL.md").write_text("---\nname: old\n---\n")
+
+    all_roots = []
+    for root, dirs, files in walk_skills_safe(tmp_path):
+        all_roots.append(str(root))
+
+    # references/ should not appear as a walked directory
+    assert not any("references" in r for r in all_roots)
+
+
+# ── Integration: iter_skill_index_files via walk_skills_safe ──────────────
+
+
+def test_iter_skill_index_files_cycle_detection(tmp_path):
+    """Public API iter_skill_index_files must terminate on a symlink cycle.
+
+    Exercises the full integration path
+    iter_skill_index_files -> walk_skills_safe, using a mutual
+    a/link->b, b/link->a symlink cycle fixture exactly as in the
+    GAP-B1 production vulnerability report (64 duplicate SKILL.md paths
+    from 2 real files before the fix).
+    """
+    import os
+    from agent.skill_utils import iter_skill_index_files
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "SKILL.md").write_text("---\nname: a\n---\n")
+    (dir_b / "SKILL.md").write_text("---\nname: b\n---\n")
+
+    # Mutual symlink cycle: a/link_to_b -> b, b/link_to_a -> a
+    try:
+        os.symlink(dir_b, dir_a / "link_to_b")
+        os.symlink(dir_a, dir_b / "link_to_a")
+    except OSError:
+        return  # symlinks not supported on this platform
+
+    # Must return without hanging. Before the fix this produced 64
+    # duplicate paths from only 2 real files (bounded only by PATH_MAX).
+    results = list(iter_skill_index_files(tmp_path, "SKILL.md"))
+
+    # Exactly the 2 real SKILL.md files; no duplicates from the cycle.
+    assert len(results) == 2, (
+        f"Expected exactly 2 SKILL.md paths, got {len(results)}: {results}"
+    )
+    assert all(str(p).endswith("SKILL.md") for p in results)

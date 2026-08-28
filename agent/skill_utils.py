@@ -802,18 +802,48 @@ def extract_skill_description(frontmatter: Dict[str, Any]) -> str:
 # ── File iteration ────────────────────────────────────────────────────────
 
 
-def iter_skill_index_files(skills_dir: Path, filename: str):
-    """Walk skills_dir yielding sorted paths matching *filename*.
-
-    Excludes Hermes metadata, VCS, virtualenv/dependency, cache, and skill
-    support directories. Support directories (references/templates/assets/
-    scripts) can contain arbitrary markdown and even archived package
-    ``SKILL.md`` files, but they are progressive-disclosure data loaded through
-    ``skill_view(..., file_path=...)`` rather than active skill roots.
+def walk_skills_safe(skills_dir: Path):
+    """Walk skills_dir with cycle detection and containment guards.
+    
+    Yields (root, dirs, files) tuples from os.walk, filtering out:
+    - EXCLUDED_SKILL_DIRS (VCS, venvs, caches)
+    - SKILL_SUPPORT_DIRS when parent has SKILL.md (progressive disclosure)
+    - Symlink cycles (via inode tracking)
+    - Paths escaping skills_dir (containment via realpath)
+    
+    This is the single source of truth for skill directory traversal.
+    Both iter_skill_index_files and prompt_builder._build_skills_manifest use this.
     """
-    skills_dir_str = str(skills_dir)
-    matches: list[str] = []
-    for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
+    skills_dir_real = skills_dir.resolve()
+    seen_inodes: Set[Tuple[int, int]] = set()
+    
+    for root, dirs, files in os.walk(str(skills_dir), followlinks=True):
+        root_path = Path(root)
+        
+        # Containment guard: ensure we haven't escaped skills_dir via symlink
+        try:
+            root_real = root_path.resolve()
+            if not (root_real == skills_dir_real or str(root_real).startswith(str(skills_dir_real) + os.sep)):
+                logger.debug("Containment violation: %s escapes %s", root, skills_dir)
+                dirs[:] = []
+                continue
+        except (OSError, RuntimeError):
+            dirs[:] = []
+            continue
+        
+        # Cycle detection: check inode of current directory
+        try:
+            root_stat = root_path.stat()
+            inode = (root_stat.st_dev, root_stat.st_ino)
+            if inode in seen_inodes:
+                logger.debug("Cycle detected at %s (inode %s)", root, inode)
+                dirs[:] = []
+                continue
+            seen_inodes.add(inode)
+        except OSError:
+            pass
+        
+        # Filter directories
         has_skill_md = "SKILL.md" in files
         dirs[:] = [
             d
@@ -821,6 +851,17 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
             if d.lower() not in EXCLUDED_SKILL_DIRS
             and not (has_skill_md and d.lower() in SKILL_SUPPORT_DIRS)
         ]
+        
+        yield root, dirs, files
+
+
+def iter_skill_index_files(skills_dir: Path, filename: str):
+    """Walk skills_dir yielding sorted paths matching *filename*.
+
+    Uses the shared walk_skills_safe() for cycle detection and containment.
+    """
+    matches: list[str] = []
+    for root, dirs, files in walk_skills_safe(skills_dir):
         if filename in files:
             matches.append(os.path.join(root, filename))
     for path in sorted(matches):
