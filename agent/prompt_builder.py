@@ -29,6 +29,7 @@ from agent.skill_utils import (
     ORG_MIRROR_DIR_NAME,
     ORG_PROVENANCE_FILE,
     SKILL_SUPPORT_DIRS,
+    _is_excluded_skill_dir,
     extract_skill_conditions,
     extract_skill_description,
     get_all_skills_dirs,
@@ -1632,17 +1633,29 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
         ]
     except OSError:
         pass
+    seen_inodes: set = set()
+    real_skills_dir = os.path.realpath(skills_dir_str)
     for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
+        # --- inode-based cycle detection for symlink loops (A->B->A) ---
+        real_root = os.path.realpath(root)
+        # --- root-containment: skip symlinks pointing outside skills_dir ---
+        if not (real_root == real_skills_dir or
+                real_root.startswith(real_skills_dir + os.sep)):
+            dirs.clear()
+            continue
+        _st = os.stat(real_root)
+        _inode_key = (_st.st_dev, _st.st_ino)
+        if _inode_key in seen_inodes:
+            dirs.clear()
+            continue
+        seen_inodes.add(_inode_key)
         has_skill_md = "SKILL.md" in files
         if root == skills_dir_str and ORG_MIRROR_DIR_NAME in dirs and active_org is None:
             dirs.remove(ORG_MIRROR_DIR_NAME)
         elif root == org_root:
             dirs[:] = [d for d in dirs if d == active_org]
         dirs[:] = [
-            d
-            for d in dirs
-            if d not in EXCLUDED_SKILL_DIRS
-            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+            d for d in dirs if not _is_excluded_skill_dir(d, has_skill_md, parent_path=root)
         ]
         for filename in ("SKILL.md", "DESCRIPTION.md"):
             if filename not in files:
