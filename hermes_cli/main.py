@@ -963,6 +963,10 @@ def _sync_bundled_skills_for_startup() -> bool:
 
     from tools.skills_sync import sync_skills
 
+    # Intentionally no force=True: Termux auto-sync runs at startup without
+    # CLI args, so there is no --override-curated-lock to honour.  The curated
+    # lock should be respected here; users who want to override it do so via
+    # an explicit `hermes skills sync --override-curated-lock`.
     sync_skills(quiet=True)
     _mark_termux_bundled_skills_synced()
     return True
@@ -2898,6 +2902,10 @@ def _sync_bundled_skills_quietly() -> None:
     try:
         from tools.skills_sync import sync_skills
 
+        # Intentionally no force=True: this fallback auto-sync fires on every
+        # CLI entrypoint (chat, dashboard, gateway) and should respect the
+        # curated lock.  Users override the lock explicitly via
+        # `hermes skills sync --override-curated-lock` or the web API flag.
         sync_skills(quiet=True)
     except Exception:
         pass
@@ -3147,10 +3155,15 @@ def cmd_chat(args):
     def _skills_dir_is_unseeded() -> bool:
         try:
             from hermes_cli.config import get_hermes_home
+            from agent.skill_utils import is_excluded_skill_path
             skills_dir = Path(get_hermes_home()) / "skills"
             if not skills_dir.is_dir():
                 return True
-            return next(skills_dir.rglob("SKILL.md"), None) is None
+            for md in skills_dir.rglob("SKILL.md"):
+                if is_excluded_skill_path(md):
+                    continue
+                return False
+            return True
         except Exception:
             return False
 
@@ -6648,7 +6661,9 @@ def _renderer_bundle_torn(dist_dir: Path) -> bool:
         # Absolute/CDN URLs aren't part of this bundle's generation.
         if not _MODULE_TAG.search(match.group(0)) or re.match(r"^[a-z]+:|^//", href, re.IGNORECASE):
             continue
-        rel = href.split("?", 1)[0].split("#", 1)[0].lstrip("./")
+        # NOTE: lstrip("./") mangles dotfiles (.env -> env). Path().as_posix()
+        # handles ./ prefix normalization correctly without character stripping.
+        rel = Path(href.split("?", 1)[0].split("#", 1)[0]).as_posix()
         if rel and not (dist_dir / rel).exists():
             return True
 
@@ -10699,7 +10714,10 @@ def cmd_profile(args):
             # already copied the source profile's skills, including any
             # user-installed or intentionally removed skills.
             if not (clone_config or clone_all):
-                result = seed_profile_skills(profile_dir)
+                result = seed_profile_skills(
+                    profile_dir,
+                    force=getattr(args, "override_curated_lock", False),
+                )
                 if result and result.get("skipped_opt_out"):
                     print(
                         "No bundled skills seeded (--no-skills). "
@@ -12543,10 +12561,39 @@ def cmd_skills(args):
         skills_config_command(args)
     elif getattr(args, "skills_action", None) in ("trust", "untrust"):
         _cmd_skills_trust(args)
+    elif getattr(args, "skills_action", None) == "check-curated":
+        _cmd_skills_check_curated(args)
     else:
         from hermes_cli.skills_hub import skills_command
 
         skills_command(args)
+
+
+def _cmd_skills_check_curated(args):
+    """``hermes skills check-curated`` — shell-queryable curated-lock gate.
+
+    Returns exit code 0 when the active profile's skills dir is NOT
+    curated-locked (safe for a bulk copy to land there) and exit code 1 when
+    it IS curated-locked (callers must refuse the bulk copy). This is the
+    process-level counterpart to ``safe_skill_copytree`` in tools/skills_sync.py:
+    shell scripts, kanban drift-repair workers, and ad-hoc ``cp -r`` / ``rsync``
+    invocations can guard themselves with::
+
+        hermes skills check-curated -p prototype-researcher || { echo "refusing: curated-locked"; exit 1; }
+
+    without importing any Python.
+    """
+    from tools.skills_sync import is_curated_locked
+
+    locked = is_curated_locked()
+    if not getattr(args, "quiet", False):
+        if locked:
+            from tools.skills_sync import _curated_lock_path
+
+            print(f"curated-locked: {_curated_lock_path()}")
+        else:
+            print("not curated-locked")
+    sys.exit(1 if locked else 0)
 
 
 def _cmd_skills_trust(args):
@@ -14215,6 +14262,14 @@ def main():
     # value is already False and --yolo silently does nothing.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
+
+    # --override-curated-lock: surface as HERMES_OVERRIDE_CURATED_LOCK env var
+    # so skill_manage() calls routed through the agent process (which read
+    # os.environ in _curated_lock_force_override()) can honour the CLI flag.
+    # Without this, the flag only reached sync_skills/seed_profile_skills
+    # via the force= kwarg but was invisible to the agent's skill_manage tool.
+    if getattr(args, "override_curated_lock", False):
+        os.environ["HERMES_OVERRIDE_CURATED_LOCK"] = "1"
 
     # Discover Python plugins and register shell hooks once, before any
     # command that can fire lifecycle hooks.  Both are idempotent; gated
