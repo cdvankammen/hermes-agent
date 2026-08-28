@@ -1189,6 +1189,49 @@ def is_skill_description_truncated_for_prompt(frontmatter: Dict[str, Any]) -> bo
 # ── File iteration ────────────────────────────────────────────────────────
 
 
+def _is_excluded_skill_dir(dirname: str, has_skill_md: bool,
+                           parent_path: "Optional[str]" = None) -> bool:
+    """Dir-level exclusion predicate for ``os.walk`` skill scanners.
+
+    Centralizes the conditions that prune a directory from skill
+    discovery so both :func:`iter_skill_index_files` and the manifest
+    builder in ``prompt_builder`` stay in lockstep.
+
+    A directory is excluded when any of:
+
+    * it is a well-known non-skill dir (``EXCLUDED_SKILL_DIRS``)
+    * its name ends with ``.bak`` (curator/backup artefacts)
+    * its name starts with ``.__`` (Python dunder-style hidden scratch dirs)
+    * the parent already contains ``SKILL.md`` and this dir is a support
+      subdirectory (``references/``, ``templates/``, ``assets/``,
+      ``scripts/``)
+    * it is a symlink whose resolved target path contains any
+      ``EXCLUDED_SKILL_DIRS`` component (e.g. ``skills/name -> skills/.venv``)
+
+    See :func:`is_excluded_skill_path` for the per-path-level version of these
+    checks.
+    """
+    if dirname.lower() in EXCLUDED_SKILL_DIRS:
+        return True
+    if dirname.endswith(".bak"):
+        return True
+    if dirname.startswith(".__"):
+        return True
+    if has_skill_md and dirname.lower() in SKILL_SUPPORT_DIRS:
+        return True
+    if parent_path is not None:
+        try:
+            full = os.path.join(parent_path, dirname)
+            if os.path.islink(full):
+                real = os.path.realpath(full)
+                if any(p.lower() in EXCLUDED_SKILL_DIRS
+                       for p in Path(real).parts):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def iter_skill_index_files(skills_dir: Path, filename: str):
     """Walk skills_dir yielding sorted paths matching *filename*.
 
@@ -1208,7 +1251,22 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
     active_org = read_active_org_id(skills_dir)
     org_root = os.path.join(skills_dir_str, ORG_MIRROR_DIR_NAME)
     matches: list[str] = []
+    seen_inodes: set = set()
+    real_skills_dir = os.path.realpath(skills_dir_str)
     for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
+        # --- inode-based cycle detection for symlink loops (A->B->A) ---
+        real_root = os.path.realpath(root)
+        # --- root-containment: skip symlinks pointing outside skills_dir ---
+        if not (real_root == real_skills_dir or
+                real_root.startswith(real_skills_dir + os.sep)):
+            dirs.clear()
+            continue
+        _st = os.stat(real_root)
+        _inode_key = (_st.st_dev, _st.st_ino)
+        if _inode_key in seen_inodes:
+            dirs.clear()
+            continue
+        seen_inodes.add(_inode_key)
         has_skill_md = "SKILL.md" in files
         if root == skills_dir_str and ORG_MIRROR_DIR_NAME in dirs and active_org is None:
             dirs.remove(ORG_MIRROR_DIR_NAME)
@@ -1216,10 +1274,7 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
             # Inside _org/: descend ONLY into the active org's mirror.
             dirs[:] = [d for d in dirs if d == active_org]
         dirs[:] = [
-            d
-            for d in dirs
-            if d not in EXCLUDED_SKILL_DIRS
-            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+            d for d in dirs if not _is_excluded_skill_dir(d, has_skill_md, parent_path=root)
         ]
         if filename in files:
             matches.append(os.path.join(root, filename))
