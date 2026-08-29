@@ -40,10 +40,13 @@ A site is considered protected if:
     2. The line or surrounding 5 lines contain a '# SAFETY:' comment explaining
        why symlink cycles cannot occur at that site.
   For shutil.copytree(...):
-    1. It passes symlinks=True explicitly (by-design symlink preservation), OR
-    2. It passes symlinks=False explicitly (symlinks not followed), OR
+    1. It passes symlinks=False explicitly (symlinks not followed — safe), OR
+    2. The call (or surrounding context) includes a check_no_symlink_escape()
+       pre-flight call that validates no escape symlinks exist in src, OR
     3. The call (or surrounding 5 lines) contains a '# SAFETY:' comment
-       documenting why following symlinks at that site is safe.
+       documenting why following/preserving symlinks at that site is safe.
+    NOTE: symlinks=True alone is NOT sufficient — it preserves symlinks as-is,
+    so an escape symlink in src still points outside in dst (data-leak vector).
 """
 
 import re
@@ -169,17 +172,25 @@ def check_file(filepath: Path) -> list[dict]:
         body_end = min(len(lines), line_start + 30)
         call_body = '\n'.join(lines[line_start - 1:body_end])
 
-        # Explicit symlinks=True is a deliberate, documented-by-syntax
-        # symlink-preserving copy (used for profile sync / Windows fallbacks).
         # Explicit symlinks=False means symlinks are NOT followed — safe.
-        if COPYTREE_SYMLINKS_TRUE.search(call_body) or COPYTREE_SYMLINKS_FALSE.search(call_body):
+        if COPYTREE_SYMLINKS_FALSE.search(call_body):
             continue
 
-        # No explicit symlinks= kwarg => copytree follows symlinks by default.
-        # Allow an explicit SAFETY: comment to override.
-        context = _context_window(lines, line_start)
+        # GAP-1 FIX: symlinks=True is NOT inherently safe. It preserves symlinks
+        # as-is, so an escape symlink in src still points outside in dst.
+        # Require either (a) a check_no_symlink_escape() pre-flight call in the
+        # surrounding context, or (b) an explicit # SAFETY: comment.
+        context = _context_window(lines, line_start, before=10, after=5)
+
+        # Recognize check_no_symlink_escape() as a safety mechanism (GAP-4 fix)
+        if 'check_no_symlink_escape' in context:
+            continue
+
         if SAFETY_COMMENT.search(context):
             continue
+
+        # symlinks=True without containment proof => violation
+        # No explicit symlinks= kwarg => copytree follows symlinks by default => also violation
 
         violations.append({
             'file': str(filepath),
@@ -237,20 +248,24 @@ def main():
     tests_failed = False
     if args.run_tests:
         import subprocess
-        print("\n--- Running cycle detection functional tests ---")
-        test_file = root / 'tests' / 'agent' / 'test_skill_utils_cycle_detection.py'
-        if not test_file.exists():
-            print(f"WARNING: Test file not found: {test_file}", file=sys.stderr)
-        else:
+        test_files = [
+            ('cycle detection', root / 'tests' / 'agent' / 'test_skill_utils_cycle_detection.py'),
+            ('copytree detection', root / 'tests' / 'ci' / 'test_check_followlinks_copytree.py'),
+        ]
+        for label, test_file in test_files:
+            print(f"\n--- Running {label} functional tests ---")
+            if not test_file.exists():
+                print(f"WARNING: Test file not found: {test_file}", file=sys.stderr)
+                continue
             result = subprocess.run(
                 [sys.executable, '-m', 'pytest', str(test_file), '-x', '-q'],
                 cwd=str(root),
             )
             if result.returncode != 0:
-                print(f"\nFAIL: Cycle detection tests failed (exit {result.returncode})")
+                print(f"\nFAIL: {label} tests failed (exit {result.returncode})")
                 tests_failed = True
             else:
-                print("PASS: Cycle detection functional tests all passed")
+                print(f"PASS: {label} functional tests all passed")
 
     if regex_failed or tests_failed:
         return 1
