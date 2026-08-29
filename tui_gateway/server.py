@@ -12576,7 +12576,7 @@ def _list_repo_files(root: str) -> list[str]:
                 dirnames[:] = [
                     d
                     for d in dirnames
-                    if d not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".")
+                    if d.lower() not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".")
                 ]
                 rel_dir = os.path.relpath(dirpath, root)
                 for f in filenames:
@@ -12741,7 +12741,7 @@ def _(rid, params: dict) -> dict:
         for entry in sorted(os.listdir(search_dir)):
             if match and not entry.lower().startswith(match_lower):
                 continue
-            if is_context and entry in _FUZZY_FALLBACK_EXCLUDES:
+            if is_context and entry.lower() in _FUZZY_FALLBACK_EXCLUDES:
                 continue
             if is_context and not prefix_tag and entry.startswith("."):
                 continue
