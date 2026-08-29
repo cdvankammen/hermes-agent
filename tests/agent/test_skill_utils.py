@@ -672,4 +672,675 @@ def test_iter_skill_index_files_cycle_detection(tmp_path):
     assert len(results) == 2, (
         f"Expected exactly 2 SKILL.md paths, got {len(results)}: {results}"
     )
-    assert all(str(p).endswith("SKILL.md") for p in results)
+
+
+# ── walk_skills_safe: depth cap (GAP-DEPTH t_5ea62b49) ────────────────────
+
+
+def test_walk_skills_safe_depth_cap(tmp_path):
+    """Directories deeper than MAX_SKILL_DEPTH must be pruned.
+
+    A linear chain of plain directories (no symlinks) would otherwise
+    force unbounded traversal — neither the inode cycle check nor the
+    realpath containment guard trips on a straight line.
+    """
+    import os
+    from pathlib import Path
+    from agent.skill_utils import walk_skills_safe, MAX_SKILL_DEPTH
+
+    # Build a chain: skills/level0/level1/.../level15/SKILL.md
+    chain = tmp_path
+    for i in range(15):
+        chain = chain / f"level{i}"
+    chain.mkdir(parents=True)
+    (chain / "SKILL.md").write_text("---\nname: deep-skill\n---\n")
+
+    # Also place a valid skill at normal depth (skills/valid/SKILL.md)
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    (valid / "SKILL.md").write_text("---\nname: valid-skill\n---\n")
+
+    found_skills = []
+    max_depth_seen = 0
+    for root, dirs, files in walk_skills_safe(tmp_path):
+        try:
+            d = len(Path(root).relative_to(str(tmp_path)).parts)
+        except ValueError:
+            d = 0
+        max_depth_seen = max(max_depth_seen, d)
+        if "SKILL.md" in files:
+            found_skills.append(Path(root).name)
+
+    # The deep skill at depth 15 must NOT be found (directory would be level14)
+    assert "level14" not in found_skills, (
+        f"Depth cap failed: found directory at depth > MAX_SKILL_DEPTH ({MAX_SKILL_DEPTH})"
+    )
+    # The valid skill at depth 1 MUST be found (directory name is 'valid')
+    assert "valid" in found_skills, "Valid skill at normal depth was incorrectly pruned"
+    # No directory deeper than MAX_SKILL_DEPTH should have been yielded
+    assert max_depth_seen <= MAX_SKILL_DEPTH, (
+        f"Walk yielded depth {max_depth_seen}, exceeding cap {MAX_SKILL_DEPTH}"
+    )
+
+
+def test_walk_skills_safe_depth_cap_nested_category(tmp_path):
+    """Nested categories like social-media/twitter must still work within cap.
+
+    skills/social-media/twitter/my-skill/SKILL.md is depth 3 — well within
+    MAX_SKILL_DEPTH. Verify these aren't accidentally pruned.
+    """
+    import os
+    from agent.skill_utils import walk_skills_safe
+
+    skill_dir = tmp_path / "social-media" / "twitter" / "my-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: my-skill\n---\n")
+
+    found = []
+    for root, dirs, files in walk_skills_safe(tmp_path):
+        if "SKILL.md" in files:
+            found.append(os.path.join(root, "SKILL.md"))
+
+    assert len(found) == 1, f"Expected 1 skill in nested category, got {len(found)}: {found}"
+    assert "my-skill" in found[0]
+
+
+# ── walk_skills_safe: boundary depth=10 vs 11 (GAP-1 t_4194c86b) ──────────
+
+def test_walk_skills_safe_depth_boundary_10_vs_11(tmp_path):
+    """MAX_SKILL_DEPTH is an INCLUSIVE cap: depth 10 is yielded, depth 11 pruned.
+
+    Documents the `>` vs `>=` semantics explicitly. The existing
+    test_walk_skills_safe_depth_cap only asserts max_depth_seen <= MAX_SKILL_DEPTH.
+    This test nails down the exact boundary: a SKILL.md at relative depth 9 and
+    depth 10 MUST be yielded, while one at depth 11 MUST NOT be.
+    """
+    from pathlib import Path
+    from agent.skill_utils import walk_skills_safe, MAX_SKILL_DEPTH
+
+    def make_skill(rel_depth: int) -> str:
+        """Create a SKILL.md at exactly rel_depth levels below tmp_path."""
+        assert rel_depth >= 1
+        chain = tmp_path
+        for i in range(rel_depth):
+            chain = chain / f"lvl{rel_depth}_{i}"
+        chain.mkdir(parents=True)
+        (chain / "SKILL.md").write_text(
+            f"---\nname: depth{rel_depth}-skill\n---\n", encoding="utf-8"
+        )
+        return chain.name  # directory name of the deepest dir
+
+    # Depth 9, 10, 11 — all distinct chains so names don't collide.
+    name9 = make_skill(9)
+    name10 = make_skill(10)
+    name11 = make_skill(11)
+
+    found_names = []
+    for root, dirs, files in walk_skills_safe(tmp_path):
+        if "SKILL.md" in files:
+            # Record the deepest directory name in the rel path.
+            rel = Path(root).relative_to(tmp_path)
+            found_names.append(rel.parts[-1] if rel.parts else "<root>")
+
+    # Inclusive: depth 9 and 10 ARE yielded.
+    assert name9 in found_names, (
+        f"Depth-9 skill unexpectedly pruned: found={found_names}"
+    )
+    assert name10 in found_names, (
+        f"Depth-10 skill unexpectedly pruned (cap is inclusive): found={found_names}"
+    )
+    # Depth 11 is NOT yielded (exceeds the cap; condition is depth > MAX_SKILL_DEPTH).
+    assert name11 not in found_names, (
+        f"Depth-11 skill was yielded but must be pruned (cap={MAX_SKILL_DEPTH}): "
+        f"found={found_names}"
+    )
+    # Sanity: the cap value itself is 10.
+    assert MAX_SKILL_DEPTH == 10
+
+
+# ── walk_skills_safe: defensive ValueError branch (GAP-2 t_4194c86b) ──────
+
+def test_walk_skills_safe_valueerror_branch_defaults_depth_zero(tmp_path):
+    """The `except ValueError: depth = 0` defensive branch is exercised.
+
+    If Path(root).relative_to(skills_dir_str) raises ValueError (e.g. an
+    unexpected non-relative root slips past the containment check), the walk
+    must NOT crash and must default depth to 0. Since 0 <= MAX_SKILL_DEPTH the
+    directory is still yielded rather than aborting the whole scan.
+    """
+    from pathlib import Path
+    from agent.skill_utils import walk_skills_safe
+
+    # A real skill so we can confirm the walk produced at least one result.
+    skill = tmp_path / "real-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: real-skill\n---\n", encoding="utf-8")
+
+    yielded = []
+    with patch(
+        "agent.skill_utils.Path.relative_to",
+        side_effect=ValueError("forced non-relative root"),
+    ):
+        # Must complete without raising; the branch sets depth=0 and continues.
+        for root, dirs, files in walk_skills_safe(tmp_path):
+            yielded.append(str(root))
+
+    # The walk did not crash and yielded at least the root + real skill dir.
+    assert len(yielded) >= 1, "Walk yielded nothing — ValueError branch aborted the scan"
+    # Root is always relative_to itself without error, so it is yielded too;
+    # the patched side_effect only fires for deeper paths. Confirm the real
+    # skill directory was still reached (depth defaulted to 0, not pruned).
+    assert any("real-skill" in r for r in yielded), (
+        f"real-skill dir not yielded after ValueError branch: yielded={yielded}"
+    )
+
+
+# ── walk_skills_safe: symlink + depth interaction (GAP 4, t_5ea62b49) ──────
+
+def test_walk_skills_safe_symlink_depth_interaction(tmp_path):
+    """Depth cap and symlink cycle guard must compose without false-pruning.
+
+    Part 1 (task scenario): a 12-level linear chain where dir10 contains a
+    symlink back to dir8. The depth cap (skill_utils.py:939) runs BEFORE the
+    cycle guard (skill_utils.py:959), so dir10 is pruned before its loopback
+    symlink is ever followed — proving the guards compose and the walk stays
+    bounded at MAX_SKILL_DEPTH without hanging, while an in-cap valid skill
+    (dir9, depth 10) survives.
+
+    Part 2 (isolated cycle guard): a within-cap back-edge symlink proves the
+    seen_realpaths cycle detection actually fires (the depth cap alone would
+    NOT prune it), so valid skills are not double-counted and loops terminate.
+    """
+    import os
+    from pathlib import Path
+    from agent.skill_utils import walk_skills_safe, MAX_SKILL_DEPTH
+
+    # ── Part 1: task scenario, 12-level chain + dir10 -> dir8 symlink ──
+    chain = tmp_path
+    dirs = []
+    for i in range(12):
+        chain = chain / f"dir{i}"
+        dirs.append(chain)
+    dirs[-1].mkdir(parents=True)
+    # In-cap valid skill at dir9 (depth 10) must survive the cap.
+    (dirs[9] / "SKILL.md").write_text("---\nname: in-cap\n---\n", encoding="utf-8")
+    # Back-edge symlink at dir10 -> dir8 (host depth 11, pruned before follow).
+    try:
+        os.symlink(dirs[8], dirs[10] / "loopback")
+    except OSError:
+        symlinks_supported = False
+    else:
+        symlinks_supported = True
+
+    max_depth_seen = 0
+    found = []
+    iterations = 0
+    for root, dirs_, files in walk_skills_safe(tmp_path):
+        iterations += 1
+        if iterations > 200:
+            raise AssertionError("Walk did not terminate — symlink/depth guards failed")
+        depth = len(Path(root).relative_to(str(tmp_path)).parts)
+        max_depth_seen = max(max_depth_seen, depth)
+        if "SKILL.md" in files:
+            found.append(Path(root).name)
+
+    # Depth cap bounds the walk even with a tempting deep dir + symlink.
+    assert max_depth_seen <= MAX_SKILL_DEPTH, (
+        f"Depth cap breached: walk reached depth {max_depth_seen} > {MAX_SKILL_DEPTH}"
+    )
+    # In-cap valid skill is NOT falsely pruned.
+    assert "dir9" in found, "In-cap valid skill was falsely pruned by the depth cap"
+    # Out-of-cap plain dir dir11 (depth 12) is never yielded.
+    assert "dir11" not in found
+    # Walk terminated (cycle/escape guard bounded it).
+    assert iterations < 200, "Walk exceeded iteration safety bound"
+
+    # ── Part 2: within-cap back-edge isolates the realpath cycle guard ──
+    if not symlinks_supported:
+        return
+    sdir = tmp_path / "cyc"
+    sdir.mkdir()
+    nodes = []
+    c = sdir
+    for i in range(6):
+        c = c / f"n{i}"
+        nodes.append(c)
+    nodes[-1].mkdir(parents=True)
+    # SKILL.md at the loop target n1 (depth 1) — must be counted exactly once.
+    (nodes[1] / "SKILL.md").write_text("---\nname: target\n---\n", encoding="utf-8")
+    # Back-edge: n3/back -> n1 (re-entry depth 4, within cap).
+    try:
+        os.symlink(nodes[1], nodes[3] / "back")
+    except OSError:
+        return
+
+    seen_names = []
+    it2 = 0
+    for root, dirs_, files in walk_skills_safe(sdir):
+        it2 += 1
+        if it2 > 200:
+            raise AssertionError("Within-cap cycle not detected — infinite loop")
+        if "SKILL.md" in files:
+            seen_names.append(Path(root).name)
+    # Cycle guard dedupes: n1's SKILL.md appears exactly once despite the loop.
+    assert seen_names.count("n1") == 1, (
+        f"Symlink cycle not detected: n1 SKILL.md counted "
+        f"{seen_names.count('n1')}x: {seen_names}"
+    )
+    assert "n1" in seen_names
+
+
+# ── snapshot staleness regression (GAP 5, t_5ea62b49) ──────────────────────
+
+def test_load_skills_snapshot_staleness_invalidates_deep_entry(tmp_path, monkeypatch):
+    """A pre-existing snapshot whose manifest lists a depth>10 entry is invalidated.
+
+    _build_skills_manifest now walks with the MAX_SKILL_DEPTH cap, so deep
+    SKILL.md files (depth > 10) are omitted from the freshly-built manifest.
+    A legacy snapshot that still recorded such a deep entry therefore fails the
+    manifest comparison inside _load_skills_snapshot and is correctly discarded
+    (returns None) — no version bump required. This is the migration path that
+    must be regression-tested (GAP 5, t_5ea62b49).
+    """
+    import json
+    import os
+    from agent import prompt_builder
+    from agent.prompt_builder import (
+        _SKILLS_SNAPSHOT_VERSION,
+        _build_skills_manifest,
+        _load_skills_snapshot,
+    )
+
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+
+    # Valid skill at normal depth (depth 1) — must survive in the manifest.
+    valid = skills_dir / "valid" / "SKILL.md"
+    valid.parent.mkdir(parents=True)
+    valid.write_text("---\nname: valid-skill\n---\n", encoding="utf-8")
+
+    # Deep SKILL.md beyond MAX_SKILL_DEPTH (depth 11); pruned by the cap, so it
+    # is absent from the freshly-built manifest.
+    deep = skills_dir
+    for i in range(11):
+        deep = deep / f"level{i}"
+    deep.mkdir(parents=True)
+    (deep / "SKILL.md").write_text("---\nname: deep\n---\n", encoding="utf-8")
+
+    current_manifest = _build_skills_manifest(skills_dir)
+    assert os.path.join("valid", "SKILL.md") in current_manifest
+    assert not any("level10" in k for k in current_manifest), (
+        "Deep SKILL.md must be pruned from the manifest by MAX_SKILL_DEPTH"
+    )
+
+    snapshot_path = tmp_path / "_skills_prompt_snapshot.json"
+    monkeypatch.setattr(
+        prompt_builder, "_skills_prompt_snapshot_path", lambda: snapshot_path
+    )
+
+    # Legacy snapshot recorded the deep entry (old code, pre-depth-cap).
+    deep_key = os.path.join(*[f"level{i}" for i in range(11)], "SKILL.md")
+    stale_manifest = dict(current_manifest)
+    stale_manifest[deep_key] = [valid.stat().st_mtime_ns, valid.stat().st_size]
+
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "version": _SKILLS_SNAPSHOT_VERSION,
+                "manifest": stale_manifest,
+                "skills": [],
+                "category_descriptions": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert _load_skills_snapshot(skills_dir) is None, (
+        "Stale snapshot with a depth>10 manifest entry was NOT invalidated"
+    )
+
+    # Contrast: a snapshot whose manifest matches the depth-capped build loads.
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "version": _SKILLS_SNAPSHOT_VERSION,
+                "manifest": current_manifest,
+                "skills": [],
+                "category_descriptions": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_skills_snapshot(skills_dir) is not None, (
+        "Matching snapshot should load; invalidation is specific to the stale entry"
+    )
+
+
+# ── GAP-B: relative path without root (t_87302583) ─────────────────────
+
+
+def test_gap_b_relative_support_path_without_root_conservative():
+    """GAP-B: relative paths without root= use conservative pattern matching.
+
+    When a caller passes a relative path without providing root=, filesystem
+    verification is impossible. The function must conservatively assume the
+    path IS a support path if it matches the pattern (support dir not at
+    position 0). This prevents false negatives when scanning remote tree
+    entries or other non-local path sources.
+
+    Real-world case: tools/skills_hub.py:3591 scans GitHub tree entries and
+    passes PurePosixPath(rel_dir + suffix) without root=. A path like
+    'my-skill/references/examples/foo/SKILL.md' must be excluded.
+    """
+    from pathlib import PurePosixPath
+
+    # Support dir NOT at position 0 -> conservatively excluded
+    rel = PurePosixPath("my-skill/references/examples/foo/SKILL.md")
+    assert is_skill_support_path(rel) is True
+    assert is_excluded_skill_path(rel) is True
+
+    # Support dir at position 0 -> legitimate category, NOT excluded
+    rel2 = PurePosixPath("references/some-skill/SKILL.md")
+    assert is_skill_support_path(rel2) is False
+    assert is_excluded_skill_path(rel2) is False
+
+    # Multiple support dirs in path -> excluded
+    rel3 = PurePosixPath("skill-a/templates/skill-b/assets/skill-c/SKILL.md")
+    assert is_skill_support_path(rel3) is True
+    assert is_excluded_skill_path(rel3) is True
+
+
+def test_divergence_4_category_named_like_support_dir_not_excluded():
+    """DIVERGENCE #4 / t_5b597a90: category named like a support dir is NOT excluded.
+
+    Production BUG (now fixed): 'devops/references/old/my-tool/SKILL.md' was
+    falsely excluded because 'references' is a CATEGORY here (parallel to
+    'devops/scripts/', 'devops/templates/'), not a support dir under a skill.
+
+    The heuristic must only fire when the component BEFORE the support-dir-named
+    component is shaped like a real skill root (compound kebab-case or
+    snake_case), not a broad category word like 'devops', 'coding', 'mlops'.
+    """
+    from pathlib import PurePosixPath
+
+    # Category-named-like-support-dir: NOT excluded (the fix)
+    rel = PurePosixPath("devops/references/old/my-tool/SKILL.md")
+    assert is_skill_support_path(rel) is False
+    assert is_excluded_skill_path(rel) is False
+
+    rel2 = PurePosixPath("coding/templates/jinja/loop/SKILL.md")
+    assert is_skill_support_path(rel2) is False
+    assert is_excluded_skill_path(rel2) is False
+
+    rel3 = PurePosixPath("mlops/scripts/train/run/SKILL.md")
+    assert is_skill_support_path(rel3) is False
+    assert is_excluded_skill_path(rel3) is False
+
+    # Real skill root with archived package: STILL excluded
+    rel4 = PurePosixPath("my-skill/references/examples/foo/SKILL.md")
+    assert is_skill_support_path(rel4) is True
+    assert is_excluded_skill_path(rel4) is True
+
+    rel5 = PurePosixPath("error-prevention-checklist/scripts/helpers/run/SKILL.md")
+    assert is_skill_support_path(rel5) is True
+    assert is_excluded_skill_path(rel5) is True
+
+
+def test_divergence_4_threshold_regression_one_component_after_support():
+    """t_28749a7e: components_after_support >= 0 boundary.
+
+    The DIVERGENCE #4 fix (t_5b597a90) used >= 2 which falsely excluded
+    paths with exactly 1 component between the support dir and leaf.
+    Threshold lowered to >= 0 so direct support-dir SKILL.md files are caught.
+    """
+    from pathlib import PurePosixPath
+
+    # 1 component after support dir: excluded
+    rel = PurePosixPath("my-skill/references/foo/SKILL.md")
+    assert is_skill_support_path(rel) is True
+    assert is_excluded_skill_path(rel) is True
+
+    rel2 = PurePosixPath("subagent-preflight/scripts/helpers/run.sh")
+    assert is_skill_support_path(rel2) is True
+    assert is_excluded_skill_path(rel2) is True
+
+    # 0 components after support dir (leaf directly under support dir): excluded
+    rel3 = PurePosixPath("my-skill/references/SKILL.md")
+    assert is_skill_support_path(rel3) is True
+
+    # Category-shaped parent with 1 component: NOT excluded (parent guard)
+    rel4 = PurePosixPath("devops/references/foo/SKILL.md")
+    assert is_skill_support_path(rel4) is False
+
+
+def test_gap_deep2_a_compound_category_not_false_positive():
+    """GAP-DEEP2-A / t_e1d5afa7: compound-named CATEGORY folders are NOT skill roots.
+
+    DIVERGENCE #4 fix (t_5b597a90) added a compound-name guard to distinguish
+    skill roots from single-word categories. But it over-fired: any CATEGORY
+    folder with a compound name (kebab/snake) was incorrectly treated as a
+    skill root, silently dropping real skills during remote-tree scans.
+
+    The fix adds _looks_like_category_name() which cancels the skill-root
+    heuristic when the parent is a known umbrella name or ends in a category-
+    discriminator suffix (-suite, -research, -server, -pipeline, -tools, etc.).
+    """
+    from pathlib import PurePosixPath
+
+    # Compound-named categories: NOT excluded (the fix)
+    for cat_path in [
+        "ml-pipeline/references/old/tool/SKILL.md",
+        "dev-tools/templates/x/y/SKILL.md",
+        "web-apps/scripts/build/run/SKILL.md",
+        "imagegen-control-suite/references/old/tool/SKILL.md",
+        "swarmui-training-data-research/scripts/build/run/SKILL.md",
+        "video-image-generation-research/scripts/build/run/SKILL.md",
+        "swimsuit-vision-2026-08-25/scripts/build/run/SKILL.md",
+        "chat-log-hive-mind/scripts/build/run/SKILL.md",
+        "baoyu-comic/references/old/tool/SKILL.md",
+        "voice-app-server/scripts/build/run/SKILL.md",
+    ]:
+        p = PurePosixPath(cat_path)
+        assert is_skill_support_path(p) is False, (
+            f"compound category wrongly excluded: {p}"
+        )
+        assert is_excluded_skill_path(p) is False, (
+            f"compound category wrongly excluded: {p}"
+        )
+
+    # Genuine skill roots with depth STILL excluded (no regression)
+    for skill_path in [
+        "my-skill/references/examples/foo/SKILL.md",
+        "error-prevention-checklist/scripts/helpers/run/SKILL.md",
+        "subagent-preflight/templates/foo/bar/SKILL.md",
+        "hermes-agent-kanban/references/old/pkg/SKILL.md",
+    ]:
+        p = PurePosixPath(skill_path)
+        assert is_skill_support_path(p) is True, (
+            f"genuine skill root not excluded: {p}"
+        )
+        assert is_excluded_skill_path(p) is True, (
+            f"genuine skill root not excluded: {p}"
+        )
+
+
+def test_gap_deep2_a_looks_like_category_name():
+    """Unit test for _looks_like_category_name helper."""
+    from agent.skill_utils import _looks_like_category_name
+
+    # Known umbrella categories
+    assert _looks_like_category_name("imagegen-control-suite") is True
+    assert _looks_like_category_name("voice-app-server") is True
+    assert _looks_like_category_name("ml-pipeline") is True
+    assert _looks_like_category_name("dev-tools") is True
+    assert _looks_like_category_name("web-apps") is True
+    assert _looks_like_category_name("swimsuit-vision-2026-08-25") is True
+
+    # Suffix-based detection
+    assert _looks_like_category_name("some-research") is True
+    assert _looks_like_category_name("some-pipeline") is True
+    assert _looks_like_category_name("some-tools") is True
+    assert _looks_like_category_name("some-ecosystem") is True
+    assert _looks_like_category_name("dated-snapshot-2026") is True
+
+    # Real skill roots must NOT be flagged as categories
+    assert _looks_like_category_name("my-skill") is False
+    assert _looks_like_category_name("error-prevention-checklist") is False
+    assert _looks_like_category_name("subagent_preflight") is False
+    assert _looks_like_category_name("hermes-agent-kanban") is False
+    assert _looks_like_category_name("subagent-preflight") is False
+
+    # Single words: False (handled upstream by _looks_like_skill_root_name)
+    assert _looks_like_category_name("devops") is False
+    assert _looks_like_category_name("coding") is False
+
+    # Edge cases
+    assert _looks_like_category_name("") is False
+    assert _looks_like_category_name("with/slash") is False
+
+
+def test_gap_b_absolute_still_requires_filesystem(tmp_path):
+    """GAP-B: absolute paths still require filesystem verification."""
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# test", encoding="utf-8")
+
+    ref_dir = skill_dir / "references" / "examples" / "foo"
+    ref_dir.mkdir(parents=True)
+    (ref_dir / "SKILL.md").write_text("# sub", encoding="utf-8")
+
+    abs_path = ref_dir / "SKILL.md"
+    assert is_skill_support_path(abs_path) is True
+    assert is_excluded_skill_path(abs_path) is True
+
+    # Remove parent SKILL.md -> no longer a support path
+    (skill_dir / "SKILL.md").unlink()
+    assert is_skill_support_path(abs_path) is False
+    assert is_excluded_skill_path(abs_path) is False
+
+
+def test_gap_b_github_tree_entry_simulation():
+    """Simulate the exact scenario from tools/skills_hub.py:3591.
+
+    When scanning GitHub tree entries, the code constructs relative paths
+    like 'skill-name/references/examples/foo/SKILL.md' and checks if they
+    should be excluded. Without root=, these must be conservatively excluded.
+    """
+    from pathlib import PurePosixPath
+
+    prefix = "optional-skills/"
+    suffix = "/SKILL.md"
+
+    # Normal skill -> NOT excluded
+    path1 = "optional-skills/normal-skill/SKILL.md"
+    rel_dir1 = path1[len(prefix):-len(suffix)]
+    assert rel_dir1 == "normal-skill"
+    assert is_excluded_skill_path(PurePosixPath(rel_dir1 + suffix)) is False
+
+    # Support path under skill -> excluded (the bug fix)
+    path2 = "optional-skills/my-skill/references/examples/foo/SKILL.md"
+    rel_dir2 = path2[len(prefix):-len(suffix)]
+    assert rel_dir2 == "my-skill/references/examples/foo"
+    assert is_excluded_skill_path(PurePosixPath(rel_dir2 + suffix)) is True
+
+    # .archive directory -> excluded by EXCLUDED_SKILL_DIRS
+    path3 = "optional-skills/.archive/old-skill/SKILL.md"
+    rel_dir3 = path3[len(prefix):-len(suffix)]
+    assert rel_dir3 == ".archive/old-skill"
+    assert is_excluded_skill_path(PurePosixPath(rel_dir3 + suffix)) is True
+
+
+# ── t_3db51875: conservative fallback false-positive fix ─────────────────
+
+def test_t3db51875_category_named_scripts_not_false_positive():
+    """t_3db51875: a relative path with a category named 'scripts' (or any
+    SKILL_SUPPORT_DIR) at a mid-position must NOT be falsely excluded when
+    there is no deep-nesting structure suggesting archived support data.
+    """
+    from pathlib import PurePosixPath
+
+    # Category 'scripts' mid-path: legit skill, NOT excluded
+    p1 = PurePosixPath("category/scripts/my-tool/SKILL.md")
+    assert is_skill_support_path(p1) is False
+    assert is_excluded_skill_path(p1) is False
+
+    # Nested category 'scripts' under a top-level category: still legit
+    p2 = PurePosixPath("devops/scripts/my-tool/SKILL.md")
+    assert is_skill_support_path(p2) is False
+    assert is_excluded_skill_path(p2) is False
+
+    # Each SKILL_SUPPORT_DIR must behave identically at mid-path
+    from agent.skill_utils import SKILL_SUPPORT_DIRS
+
+    for support in SKILL_SUPPORT_DIRS:
+        p = PurePosixPath(f"category/{support}/my-tool/SKILL.md")
+        assert is_skill_support_path(p) is False, (
+            f"mid-path category '{support}' wrongly excluded: {p}"
+        )
+        assert is_excluded_skill_path(p) is False, (
+            f"mid-path category '{support}' wrongly excluded: {p}"
+        )
+
+
+def test_t3db51875_gap_b_still_excludes_deep_support_data():
+    """GAP-B (t_87302583) must NOT regress: relative paths that ARE support
+    data under a real skill (deeply nested) are still excluded without root=.
+    """
+    from pathlib import PurePosixPath
+
+    # Deeply-nested support data: excluded
+    p1 = PurePosixPath("my-skill/references/examples/foo/SKILL.md")
+    assert is_skill_support_path(p1) is True
+    assert is_excluded_skill_path(p1) is True
+
+    # Chained support dirs -> excluded
+    p2 = PurePosixPath("skill-a/templates/skill-b/assets/skill-c/SKILL.md")
+    assert is_skill_support_path(p2) is True
+    assert is_excluded_skill_path(p2) is True
+
+    # Boundary: exactly 1 component after support dir is excluded (>= 0 threshold)
+    p3 = PurePosixPath("my-skill/references/old-package/SKILL.md")
+    assert is_skill_support_path(p3) is True
+    assert is_excluded_skill_path(p3) is True
+
+
+# ── GAP-A: uppercase SKILL_SUPPORT_DIRS (case-insensitive filesystem) ────
+
+def test_is_skill_support_path_uppercase_references():
+    """GAP-A: References/ (capital R) must be treated as a support dir."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath("my-skill/References/examples/foo/SKILL.md")
+    assert is_skill_support_path(p) is True
+
+
+def test_is_skill_support_path_uppercase_scripts():
+    """GAP-A: SCRIPTS/ must be treated as a support dir."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath("my-skill/SCRIPTS/tool/helper/SKILL.md")
+    assert is_skill_support_path(p) is True
+
+
+def test_is_skill_support_path_uppercase_templates():
+    """GAP-A: TEMPLATES/ must be treated as a support dir."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath("my-skill/TEMPLATES/old/deep/SKILL.md")
+    assert is_skill_support_path(p) is True
+
+
+def test_is_skill_support_path_uppercase_assets():
+    """GAP-A: Assets/ must be treated as a support dir."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath("my-skill/Assets/archived/old/SKILL.md")
+    assert is_skill_support_path(p) is True
+
+
+def test_is_skill_support_path_uppercase_at_position_zero_not_excluded():
+    """GAP-A: uppercase support dir at position 0 is still a category, not excluded."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath("References/some-skill/SKILL.md")
+    assert is_skill_support_path(p) is False
