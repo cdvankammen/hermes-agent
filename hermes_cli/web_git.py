@@ -17,7 +17,10 @@ import os
 import re
 import shutil
 import subprocess
+import unicodedata
 from pathlib import Path
+
+from hermes_cli._subprocess_compat import noninteractive_git_env
 
 _GIT_TIMEOUT = 30
 _GH_TIMEOUT = 30
@@ -31,16 +34,24 @@ _TRUNK_BRANCHES = ("main", "master")
 
 def _git(cwd: str, args: list[str], *, timeout: int = _GIT_TIMEOUT) -> tuple[int, str, str]:
     """Run ``git`` in ``cwd``. Returns (returncode, stdout, stderr); never raises
-    on a non-zero exit (callers decide what an error means)."""
+    on a non-zero exit (callers decide what an error means).
+
+    Runs non-interactively (stdin nulled, ``GIT_TERMINAL_PROMPT=0``): these
+    calls serve authenticated REST requests from the dashboard/desktop, so a
+    credential prompt from ``fetch``/``push``/``pull`` could never be answered
+    — it would just hang the request until the timeout. Failing fast surfaces
+    the real auth error in the toast instead."""
     try:
         proc = subprocess.run(
             ["git", *args],
             cwd=cwd,
             capture_output=True,
-            text=True,
+            text=True, encoding='utf-8', errors='strict',
             timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=noninteractive_git_env(),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return 1, "", "git invocation failed"
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -68,31 +79,260 @@ def _is_dir(cwd: str) -> bool:
 # ── shared helpers ───────────────────────────────────────────────────────────
 
 
+def _git_unquote_path(path: str) -> str:
+    """Unquote a git C-escaped path string.
+
+    Git wraps paths containing special characters in ``"..."`` and applies
+    C-style escaping: ``\\\\`` for backslash, ``\"`` for quote, ``\\t`` for
+    tab, ``\\n`` for newline, ``\\NNN`` (1-3 octal digits) for raw byte
+    values (used for non-ASCII UTF-8 bytes when ``core.quotePath`` is on),
+    ``\\xHH`` for hex byte values, and ``\\uHHHH`` for unicode codepoints.
+
+    Also strips ``./`` prefixes that git sometimes prepends (t_9b34356b).
+
+    Returns the decoded UTF-8 string.  Raises ``ValueError`` on malformed
+    input (NUL bytes, truncated escapes, surrogates) so callers can fall
+    back cleanly.
+    """
+    # Only strip \r\n (subprocess noise), NOT spaces — filenames can have
+    # leading/trailing spaces (t_c95e42bf whitespace preservation).
+    path = str(path or "").rstrip('\r\n')
+    if not path:
+        return path
+    # Strip ./ prefix(es) that git sometimes prepends (t_9b34356b/t_900fc90a)
+    had_dot_prefix = path.startswith('./')
+    while path.startswith('./'):
+        path = path[2:]
+    # .//a.py strips to /a.py (absolute) — strip the exposed leading slash
+    if had_dot_prefix and path.startswith('/'):
+        path = path.lstrip('/')
+    if not path:
+        return path
+    # Strip outer quotes if present
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        inner = path[1:-1]
+    else:
+        # Not quoted — return as-is (no unescaping needed), but still enforce
+        # the same NUL/surrogate guard so the early-return path cannot bypass
+        # validation (GAP-DEEP2-A, t_67450fb0).
+        if '\x00' in path:
+            raise ValueError("NUL byte in path")
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in path):
+            raise ValueError(f"surrogate codepoint in path: {path!r}")
+        return unicodedata.normalize('NFC', path)
+    raw_bytes: list[int] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == '\\' and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt == '\\':
+                raw_bytes.append(ord('\\'))
+                i += 2
+            elif nxt == '"':
+                raw_bytes.append(ord('"'))
+                i += 2
+            elif nxt == 't':
+                raw_bytes.append(ord('\t'))
+                i += 2
+            elif nxt == 'n':
+                raw_bytes.append(ord('\n'))
+                i += 2
+            elif nxt == 'a':
+                raw_bytes.append(ord('\a'))
+                i += 2
+            elif nxt == 'b':
+                raw_bytes.append(ord('\b'))
+                i += 2
+            elif nxt == 'f':
+                raw_bytes.append(ord('\f'))
+                i += 2
+            elif nxt == 'r':
+                raw_bytes.append(ord('\r'))
+                i += 2
+            elif nxt == 'v':
+                raw_bytes.append(ord('\v'))
+                i += 2
+            elif nxt == 'x':
+                # Hex byte encoding: \xHH (exactly 2 hex digits)
+                if i + 3 >= len(inner):
+                    raise ValueError(f"truncated \\x escape at position {i}")
+                hex_chars = inner[i + 2:i + 4]
+                if not all(c in '0123456789abcdefABCDEF' for c in hex_chars):
+                    raise ValueError(f"malformed \\x escape: \\x{hex_chars}")
+                byte_val = int(hex_chars, 16)
+                if byte_val == 0:
+                    raise ValueError("NUL byte in path")
+                raw_bytes.append(byte_val)
+                i += 4
+            elif nxt == 'u':
+                # Unicode escape: \uHHHH (exactly 4 hex digits)
+                if i + 5 >= len(inner):
+                    raise ValueError(f"truncated \\u escape at position {i}")
+                hex_chars = inner[i + 2:i + 6]
+                if not all(c in '0123456789abcdefABCDEF' for c in hex_chars):
+                    raise ValueError(f"malformed \\u escape: \\u{hex_chars}")
+                codepoint = int(hex_chars, 16)
+                if 0xD800 <= codepoint <= 0xDFFF:
+                    raise ValueError(f"surrogate codepoint U+{codepoint:04X} in path")
+                if codepoint == 0:
+                    raise ValueError("NUL byte in path")
+                raw_bytes.extend(chr(codepoint).encode('utf-8'))
+                i += 6
+            elif '0' <= nxt <= '7':
+                # Octal byte encoding: \NNN (1-3 octal digits)
+                octal_str = ''
+                j = i + 1
+                while j < len(inner) and j < i + 4 and '0' <= inner[j] <= '7':
+                    octal_str += inner[j]
+                    j += 1
+                byte_val = int(octal_str, 8)
+                if byte_val > 255:
+                    raise ValueError(f"octal escape \\{octal_str} exceeds byte range")
+                if byte_val == 0:
+                    raise ValueError("NUL byte in path")
+                raw_bytes.append(byte_val)
+                i = j
+            else:
+                # Unknown escape — fail closed (GAP-C, t_d5de35fa).
+                # Git only emits \\, \", \a, \b, \t, \n, \v, \f, \r,
+                # \NNN (octal), and (with core.quotePath) \xHH / \uHHHH.
+                # Anything else is either a bug in our parser or malformed
+                # input — silently dropping the backslash corrupts paths.
+                raise ValueError(
+                    f"unrecognized escape sequence \\{nxt} at position {i}"
+                )
+        elif ch == '\\':
+            # Trailing backslash with no next char
+            raise ValueError("truncated escape at end of path")
+        else:
+            if ord(ch) == 0:
+                raise ValueError("NUL byte in path")
+            raw_bytes.append(ord(ch))
+            i += 1
+    return unicodedata.normalize('NFC', bytes(raw_bytes).decode('utf-8', errors='strict'))
+
+
 def resolve_rename_path(raw: str) -> str:
     """``old => new`` (and ``dir/{old => new}/f``) → the NEW path, so a row
-    addresses the real file for diff/stage."""
-    path = str(raw or "").strip()
+    addresses the real file for diff/stage.
+
+    GAP-DEEP-A fix (t_1ee848fc): the previous implementation mishandled three
+    quote cases:
+
+    1. A quoted literal whose *filename* contains ``=>`` — e.g. ``"a => b.py"``
+       — was split on the embedded `` => `` and returned ``b.py"`` (orphan
+       trailing quote, an invalid path).  Git does not C-quote a ``=>``
+       inside a filename (verified empirically), so a quoted name never holds
+       a real rename delimiter; the whole quoted token must be unquoted as one
+       unit before any rename split.
+    2. A quoted rename pair — ``"old.py" => "new.py"`` — left the two inner
+       quotes orphaned (``"new.py"``).  The per-side quotes must be stripped
+       independently, not by chopping the first/last quote of the whole entry.
+    3. ``core.quotePath`` C-escaped non-ASCII names — e.g. ``"caf\\303\\251.py"``
+       — were returned raw instead of decoded to ``café.py``.  Git emits these
+       by default whenever a path has a non-ASCII/control byte, and feeding the
+       quoted literal back as a pathspec silently matches nothing.
+
+    The logic is ported from :func:`_canonical_numstat_path` in
+    ``update_cmd.py`` (GAP-X1/X2/I), which already handles all three cases via
+    :func:`_git_unquote_path`.  We split on the rename delimiter *first* when
+    one is present, then unquote each side; otherwise unquote the whole token.
+    """
+    # Only strip \r\n (subprocess noise), NOT spaces — filenames can have
+    # leading/trailing spaces (t_c95e42bf whitespace preservation).
+    path = str(raw or "").rstrip('\r\n')
+    if not path:
+        return ""
+    # Whitespace-only input with no quoted content is degenerate (not a real
+    # filename) — collapse to empty so callers skip it.
+    if not path.strip():
+        return ""
+    # A single C-quoted token like '"a => b.py"' has an embedded ' => ' that
+    # is NOT a rename delimiter — git does not quote => inside filenames, so
+    # this can only be a literal filename wrapped by core.quotePath.  Detect
+    # this case FIRST: if the whole string starts and ends with '"', treat it
+    # as one unit and unquote without splitting.
+    if path.startswith('"') and path.endswith('"') and path.count('"') == 2:
+        try:
+            return _git_unquote_path(path)
+        except ValueError:
+            return ""
+    # Rename pair (possibly with per-side quotes): split on ' => ' first so
+    # each side is unquoted independently (no orphan inner quotes).
+    if " => " in path:
+        left, right = path.split(" => ", 1)
+        try:
+            path = _git_unquote_path(left) + " => " + _git_unquote_path(right)
+        except ValueError:
+            return ""
+    else:
+        try:
+            path = _git_unquote_path(path)
+        except ValueError:
+            return ""
+    # Strip only \r\n, preserve filename spaces
+    path = path.rstrip('\r\n')
     if " => " not in path:
         return path
+
+    # Brace form: dir/{old => new}/f or {a => b}
     head, _, tail = path.partition("{")
     if tail and "}" in tail:
         inner, _, suffix = tail.partition("}")
-        _, _, to = inner.partition(" => ")
-        return f"{head}{to}{suffix}".replace("//", "/")
-    return path.split(" => ")[-1].strip()
+        if " => " in inner:
+            # GAP-A (t_a5825103): use split, NOT rsplit. Git numstat brace-form
+            # 'src/{old.py => a => b.py}' means rename old.py -> 'a => b.py'
+            # (the destination filename legitimately contains ' => '). rsplit
+            # took the RIGHTMOST delimiter, mangling the destination to 'b.py'.
+            _, to = inner.split(" => ", 1)
+        else:
+            to = inner
+        result = f"{head}{to}{suffix}"
+        # Normalize double slashes but preserve spaces
+        while "//" in result:
+            result = result.replace("//", "/")
+        return result.rstrip('\r\n')
+
+    # Flat form: everything after the last " => "
+    return path.rsplit(" => ", 1)[1].rstrip('\r\n')
+
+
+def _canonical_numstat_path(path: str) -> str:
+    """Canonical path for a numstat row — calls resolve_rename_path.
+
+    Kept as a named alias so legacy callers/tests that reference
+    ``_canonical_numstat_path`` (originally defined in update_cmd.py,
+    GAP-X1/X2/I) keep working after the function moved to web_git.py.
+    The rename/quote semantics are identical to :func:`resolve_rename_path`.
+    """
+    return resolve_rename_path(path)
 
 
 def _numstat(cwd: str, args: list[str]) -> dict[str, tuple[int, int]]:
     """``git diff --numstat`` → {path: (added, removed)}; binary files (``-``) → 0."""
-    out = _git_out(cwd, ["diff", "--numstat", *args])
+    out = _git_out(cwd, ["-c", "core.quotepath=false", "diff", "--numstat", *args])
     counts: dict[str, tuple[int, int]] = {}
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) < 3:
             continue
-        added = 0 if parts[0] == "-" else int(parts[0] or 0)
-        removed = 0 if parts[1] == "-" else int(parts[1] or 0)
-        counts[resolve_rename_path(parts[2])] = (added, removed)
+        try:
+            added = 0 if parts[0] == "-" else int(parts[0] or 0)
+            removed = 0 if parts[1] == "-" else int(parts[1] or 0)
+        except ValueError:
+            continue  # skip corrupt numstat line with non-numeric counts
+        # GAP-DEEP-D2-1: resolve rename paths so dict keys match what
+        # _walk_entries() → resolve_rename_path() produces at lookup time.
+        # Without this, renames (e.g. "old.py => new.py") become the raw
+        # string key while lookups use just "new.py" — always misses.
+        resolved = resolve_rename_path(parts[2].rstrip('\r\n'))
+        # Skip corrupt/unresolvable entries (resolve_rename_path returns ""
+        # on malformed git output), so a bad path doesn't poison the dict
+        # with an empty key and crash the review tree.
+        if not resolved:
+            continue
+        counts[resolved] = (added, removed)
     return counts
 
 
@@ -157,6 +397,8 @@ def _walk_entries(raw: str):
     """Yield (tag, xy, path) per changed file from ``git status --porcelain=v2 -z``,
     skipping branch headers and the rename/copy origin-path records. One walker
     feeds the rail, the review list, and the commit flow."""
+    if not raw:
+        return
     records = raw.split("\0")
     i = 0
     while i < len(records):
@@ -165,13 +407,40 @@ def _walk_entries(raw: str):
         if tag == "?":
             yield "?", "??", rec[2:]
         elif tag == "u":
-            yield "u", rec.split(" ")[1], rec.split(" ", 10)[-1]
+            # GAP-DEEP-B: guard against malformed 'u' records (bare 'u' or
+            # insufficient fields) that would raise IndexError on split.
+            # Porcelain v2 unmerged format: u XY sub mH mI mW hH hI path
+            # Minimum valid record has tag + XY + path = 3 fields.
+            parts = rec.split(" ")
+            if len(parts) < 3:
+                i += 1  # advance past this record before continue
+                continue  # malformed unmerged record, skip
+            # Use split(" ", 10)[-1] to preserve paths with spaces (same as
+            # the original logic). The guard above ensures parts[1] is safe.
+            yield "u", parts[1], rec.split(" ", 10)[-1]
         elif tag in ("1", "2"):
             xy = rec.split(" ")[1]
             path = rec.split(" ", 8)[-1] if tag == "1" else rec.split(" ", 9)[-1]
+            # tag-2: consume the origin-path NUL record unconditionally,
+            # BEFORE resolve/skip, so the advance happens regardless of
+            # whether continue skips the bottom i += 1.
             if tag == "2":
                 i += 1  # rename/copy: the origin path is the next NUL record
-            yield tag, xy, resolve_rename_path(path)
+            path = resolve_rename_path(path)
+            # Skip corrupt/unresolvable entries (resolve_rename_path returns ""
+            # on malformed git output) so a bad path doesn't crash the walker
+            # or pollute the review list.
+            if not path:
+                # GAP-W1 (t_2248fbc3): for tag-2, the first i += 1 above
+                # advanced header→origin-path. The continue below skips the
+                # bottom i += 1, so we must advance past the origin-path here
+                # too, otherwise i lands ON the origin-path record and the next
+                # iteration misparses it as a new entry (IndexError when it
+                # starts with '1' or '2' and lacks the expected field shape).
+                if tag == "2":
+                    i += 1
+                continue
+            yield tag, xy, path
         i += 1
 
 
@@ -310,16 +579,16 @@ def review_diff(cwd: str, file_path: str, scope: str, base_ref: str | None, stag
         return ""
     if scope == "branch":
         base = _branch_base(cwd)
-        return _git_out(cwd, ["diff", f"{base}...HEAD", "--", file_path]) if base else ""
+        return _git_out(cwd, ["-c", "core.quotepath=false", "diff", f"{base}...HEAD", "--", file_path]) if base else ""
     if scope == "lastTurn":
-        return _git_out(cwd, ["diff", base_ref, "--", file_path]) if base_ref else ""
+        return _git_out(cwd, ["-c", "core.quotepath=false", "diff", base_ref, "--", file_path]) if base_ref else ""
     if staged:
-        return _git_out(cwd, ["diff", "--cached", "--", file_path])
-    worktree = _git_out(cwd, ["diff", "--", file_path])
+        return _git_out(cwd, ["-c", "core.quotepath=false", "diff", "--cached", "--", file_path])
+    worktree = _git_out(cwd, ["-c", "core.quotepath=false", "diff", "--", file_path])
     if worktree.strip():
         return worktree
     # Untracked: synthesize an all-add diff (exits non-zero by design).
-    _, out, _ = _git(cwd, ["diff", "--no-index", "--", os.devnull, file_path])
+    _, out, _ = _git(cwd, ["-c", "core.quotepath=false", "diff", "--no-index", "--", os.devnull, file_path])
     return out
 
 
@@ -328,13 +597,16 @@ def file_diff_vs_head(cwd: str, file_path: str) -> str:
     review_diff, never all-adds a clean tracked file; only a genuinely untracked one."""
     if not _is_dir(cwd):
         return ""
-    head = _git_out(cwd, ["diff", "HEAD", "--", file_path])
+    head = _git_out(cwd, ["-c", "core.quotepath=false", "diff", "HEAD", "--", file_path])
     if head.strip():
         return head
-    status = _git_out(cwd, ["status", "--porcelain", "--", file_path])
-    if not status.strip().startswith("??"):
+    code, raw, _ = _git(cwd, ["status", "--porcelain=v2", "-z", "--", file_path])
+    if code != 0 or not raw.strip():
         return ""
-    _, out, _ = _git(cwd, ["diff", "--no-index", "--", os.devnull, file_path])
+    # v2 untracked format: "? path\0" — check for untracked tag
+    if not any(rec and rec[0] == "?" for rec in raw.split("\0")):
+        return ""
+    _, out, _ = _git(cwd, ["-c", "core.quotepath=false", "diff", "--no-index", "--", os.devnull, file_path])
     return out
 
 
@@ -397,7 +669,7 @@ def review_commit_context(cwd: str) -> dict:
     entries = list(_walk_entries(raw))
 
     has_staged = any(_entry_staged(tag, xy) for tag, xy, _ in entries)
-    diff = _git_out(cwd, ["diff", "--cached"]) if has_staged else _git_out(cwd, ["diff", "HEAD"])
+    diff = _git_out(cwd, ["-c", "core.quotepath=false", "diff", "--cached"]) if has_staged else _git_out(cwd, ["-c", "core.quotepath=false", "diff", "HEAD"])
     if len(diff) > _COMMIT_CONTEXT_DIFF_MAX_CHARS:
         omitted = len(diff) - _COMMIT_CONTEXT_DIFF_MAX_CHARS
         diff = f"{diff[:_COMMIT_CONTEXT_DIFF_MAX_CHARS]}\n# diff truncated: {omitted} chars omitted\n"
@@ -419,11 +691,17 @@ def review_commit_context(cwd: str) -> dict:
 def _gh(cwd: str, args: list[str]) -> tuple[bool, str]:
     if not shutil.which("gh"):
         return False, ""
+    # Same non-interactive contract as _git: these serve REST requests, so gh
+    # must fail fast instead of prompting (GH_PROMPT_DISABLED is gh's own
+    # documented kill-switch for interactive prompts).
+    env = noninteractive_git_env()
+    env["GH_PROMPT_DISABLED"] = "1"
     try:
         proc = subprocess.run(
-            ["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=_GH_TIMEOUT
+            ["gh", *args], cwd=cwd, capture_output=True, text=True, encoding='utf-8', errors='strict', timeout=_GH_TIMEOUT,
+            stdin=subprocess.DEVNULL, env=env,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return False, ""
     return proc.returncode == 0, proc.stdout or ""
 
@@ -445,6 +723,96 @@ def review_ship_info(cwd: str) -> dict:
     if pr and pr.get("url"):
         return {"ghReady": True, "pr": {"url": pr["url"], "state": pr.get("state"), "number": pr.get("number")}}
     return {"ghReady": True, "pr": None}
+
+
+# GraphQL asks per branch, so the answer can't be crowded out the way a
+# `gh pr list` page can. Aliases let one request carry many branches; 50 keeps
+# the document well inside GitHub's node budget.
+_PR_QUERY_BRANCH_CHUNK = 50
+_PR_QUERY_BRANCH_CAP = 300
+
+
+_PR_NODE_FIELDS = "number state isDraft isCrossRepository title url headRefName"
+
+
+def _pr_query(owner: str, name: str, branches: list[str], numbers: list[int]) -> str:
+    fields = [
+        f"b{i}: pullRequests(headRefName: {json.dumps(branch)}, first: 5, "
+        f"orderBy: {{field: CREATED_AT, direction: DESC}}) "
+        f"{{ nodes {{ {_PR_NODE_FIELDS} }} }}"
+        for i, branch in enumerate(branches)
+    ]
+    # A PR recovered from a transcript is known by number, and asking for it
+    # directly also tells us its branch — so it lands in the same by-branch map
+    # as everything else.
+    fields += [f"n{i}: pullRequest(number: {n}) {{ {_PR_NODE_FIELDS} }}" for i, n in enumerate(numbers)]
+    return (
+        f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{\n"
+        + "\n".join(fields)
+        + "\n} }"
+    )
+
+
+def _pr_payload(pr: dict) -> dict:
+    return {
+        "branch": str(pr.get("headRefName")),
+        "draft": bool(pr.get("isDraft")),
+        "number": int(pr.get("number") or 0),
+        "state": str(pr.get("state") or "").lower(),
+        "title": str(pr.get("title") or ""),
+        "url": str(pr.get("url") or ""),
+    }
+
+
+def review_pr_list(cwd: str, branches: list[str], numbers: list[int] = None) -> dict:
+    """The PRs on the given branches (plus any asked for by number). Asks GitHub
+    about the branches we actually have sessions on rather than listing the
+    repo's newest PRs and hoping ours are in the page."""
+    if not _is_dir(cwd):
+        return {"ghReady": False, "prs": []}
+    wanted = list(dict.fromkeys(str(b) for b in (branches or []) if b))[:_PR_QUERY_BRANCH_CAP]
+    by_number = list(dict.fromkeys(int(n) for n in (numbers or []) if n))[:_PR_QUERY_BRANCH_CAP]
+    if not wanted and not by_number:
+        return {"ghReady": False, "prs": []}
+    repo_ok, repo_out = _gh(cwd, ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+    owner, _, name = repo_out.strip().partition("/")
+    if not repo_ok or not owner or not name:
+        # gh missing, unauthenticated, or no GitHub remote — all "nothing to badge".
+        return {"ghReady": False, "prs": []}
+
+    prs: list[dict] = []
+    chunks = [
+        (wanted[i : i + _PR_QUERY_BRANCH_CHUNK], [])
+        for i in range(0, len(wanted), _PR_QUERY_BRANCH_CHUNK)
+    ] + [
+        ([], by_number[i : i + _PR_QUERY_BRANCH_CHUNK])
+        for i in range(0, len(by_number), _PR_QUERY_BRANCH_CHUNK)
+    ]
+    for branch_chunk, number_chunk in chunks:
+        ok, out = _gh(cwd, ["api", "graphql", "-f", f"query={_pr_query(owner, name, branch_chunk, number_chunk)}"])
+        if not ok:
+            continue
+        try:
+            repository = (json.loads(out).get("data") or {}).get("repository") or {}
+        except json.JSONDecodeError:
+            continue  # A malformed chunk drops its branches; the rest still resolve.
+        for key, field in repository.items():
+            if not field:
+                continue
+            if key.startswith("n"):
+                # Asked for by number, so it's ours by construction — a fork PR
+                # can't be recovered from our own transcript.
+                if field.get("headRefName"):
+                    prs.append(_pr_payload(field))
+                continue
+            # Fork PRs share our branch namespace: a contributor's `main` is how
+            # a session sitting on trunk ends up badged with a stranger's closed
+            # PR. Only this repo's own branches describe our sessions.
+            nodes = field.get("nodes") or []
+            pr = next((n for n in nodes if n and not n.get("isCrossRepository")), None)
+            if pr and pr.get("headRefName"):
+                prs.append(_pr_payload(pr))
+    return {"ghReady": True, "prs": prs}
 
 
 def review_create_pr(cwd: str) -> dict:
@@ -576,19 +944,46 @@ def _unique_dir(base: str) -> str:
     return candidate
 
 
+def _remote_of_ref(cwd: str, name: str) -> str:
+    """The remote a ref belongs to ("origin" for "origin/main"), or "" when the
+    name is not a remote-tracking ref in this repo. Asks git rather than
+    assuming the remote is called "origin" (mirrors the Electron op)."""
+    if "/" not in name:
+        return ""
+    code, _, _ = _git(cwd, ["show-ref", "--verify", "--quiet", f"refs/remotes/{name}"])
+    if code != 0:
+        return ""
+    return name.split("/", 1)[0]
+
+
 def worktree_add(cwd: str, options: dict) -> dict:
     _ensure_repo(cwd)
     root = _main_root(cwd)
     options = options or {}
 
-    existing = _sanitize_branch(options.get("existingBranch") or "")
+    requested = _sanitize_branch(options.get("existingBranch") or "")
     if options.get("existingBranch"):
-        if not existing:
+        if not requested:
             raise RuntimeError("Branch name is required.")
-        if existing == _default_branch(root):
+        # "origin/feature" is a remote-tracking ref, not a branch git can check
+        # out — `git worktree add <dir> origin/feature` detaches HEAD. Create a
+        # local branch with the same short name that tracks the remote ref,
+        # like `git switch feature` does for a branch on exactly one remote.
+        # (Parity with the Electron op; a remote gateway serves this mirror, so
+        # the desktop's convert-a-branch flow must behave identically. #81724)
+        remote = _remote_of_ref(root, requested)
+        existing = requested.split("/", 1)[1] if remote else requested
+        if not remote and existing == _default_branch(root):
             _git_ok(root, ["switch", existing])
             return {"path": root, "branch": existing, "repoRoot": root}
         target = _unique_dir(os.path.join(root, ".worktrees", _slugify(existing)))
+        if remote:
+            # Best-effort freshness: the remote-tracking ref is stale if the
+            # user did not fetch recently. On failure (offline, branch gone)
+            # the last known ref is still there to branch from.
+            _git(root, ["fetch", remote, existing])
+            _git_ok(root, ["worktree", "add", "--track", "-b", existing, target, requested])
+            return {"path": target, "branch": existing, "repoRoot": root}
         _git_ok(root, ["worktree", "add", target, existing])
         return {"path": target, "branch": existing, "repoRoot": root}
 
@@ -605,6 +1000,11 @@ def worktree_add(cwd: str, options: dict) -> dict:
         if base.startswith("origin/"):
             remote_branch = base[len("origin/"):]
             _git(root, ["fetch", "origin", remote_branch])
+            # Branching off a remote-tracking ref auto-sets up tracking (the
+            # new branch silently wired to origin's upstream). The user wants a
+            # standalone local branch — like `git checkout origin/main && git
+            # checkout -b new` — so suppress it (parity with the Electron op).
+            args.append("--no-track")
         args.append(base)
     code, _, err = _git(root, args)
     if code != 0:
@@ -626,6 +1026,10 @@ def worktree_remove(cwd: str, worktree_path: str, force: bool) -> dict:
 
 
 def branch_list(cwd: str) -> list[dict]:
+    """Branches for the convert-a-branch picker: local heads first, then the
+    remote-tracking refs that have no local head yet (a teammate's branch is
+    reachable without a manual checkout). Parity with the Electron op — a
+    remote gateway serves this mirror for the same desktop UI (#81724)."""
     out = _git_out(
         cwd, ["for-each-ref", "--format=%(refname:short)", "--sort=-committerdate", "refs/heads"]
     )
@@ -634,15 +1038,44 @@ def branch_list(cwd: str) -> list[dict]:
     trees = worktree_list(cwd)
     path_by_branch = {t["branch"]: t["path"] for t in trees if t["branch"]}
     trunk = _default_branch(cwd)
-    return [
-        {
-            "name": name,
-            "checkedOut": name in path_by_branch,
-            "isDefault": bool(trunk and name == trunk),
-            "worktreePath": path_by_branch.get(name),
-        }
-        for name in (line.strip() for line in out.split("\n"))
+    locals_ = [name for name in (line.strip() for line in out.split("\n")) if name]
+    local_set = set(locals_)
+    remote_out = _git_out(
+        cwd, ["for-each-ref", "--format=%(refname:short)", "--sort=-committerdate", "refs/remotes"]
+    )
+    remotes = [
+        name
+        for name in (line.strip() for line in remote_out.split("\n"))
         if name
+        # "origin/HEAD" is a symbolic alias for the remote's default branch —
+        # not a branch, and a duplicate row in the list.
+        and not name.endswith("/HEAD")
+        # A remote branch tracked locally is reachable via its local head; a
+        # second row is noise, and checking out the remote ref detaches HEAD.
+        and name.split("/", 1)[-1] not in local_set
+    ]
+    return [
+        *(
+            {
+                "name": name,
+                "checkedOut": name in path_by_branch,
+                "isDefault": bool(trunk and name == trunk),
+                "isRemote": False,
+                "worktreePath": path_by_branch.get(name),
+            }
+            for name in locals_
+        ),
+        *(
+            {
+                # No local checkout, and never the local trunk.
+                "name": name,
+                "checkedOut": False,
+                "isDefault": False,
+                "isRemote": True,
+                "worktreePath": None,
+            }
+            for name in remotes
+        ),
     ]
 
 
