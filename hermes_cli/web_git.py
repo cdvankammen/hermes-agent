@@ -13,6 +13,7 @@ can surface a toast. Callers pass an already path-hardened ``cwd``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,12 @@ _UNTRACKED_SCAN_CAP = 500
 _COMMIT_CONTEXT_DIFF_MAX_CHARS = 120_000
 _COMMIT_CONTEXT_UNTRACKED_MAX = 80
 _TRUNK_BRANCHES = ("main", "master")
+
+logger = logging.getLogger(__name__)
+
+# Counter for corrupt paths dropped by resolve_rename_path — exposed so
+# review tree summaries can report "N files dropped due to corrupt paths".
+_corrupt_path_count = 0
 
 
 def _git(cwd: str, args: list[str], *, timeout: int = _GIT_TIMEOUT) -> tuple[int, str, str]:
@@ -272,6 +279,7 @@ def resolve_rename_path(raw: str) -> str:
     :func:`_git_unquote_path`.  We split on the rename delimiter *first* when
     one is present, then unquote each side; otherwise unquote the whole token.
     """
+    global _corrupt_path_count
     # Only strip \r\n (subprocess noise), NOT spaces — filenames can have
     # leading/trailing spaces (t_c95e42bf whitespace preservation).
     path = str(raw or "").rstrip('\r\n')
@@ -289,7 +297,9 @@ def resolve_rename_path(raw: str) -> str:
     if path.startswith('"') and path.endswith('"') and path.count('"') == 2:
         try:
             return _git_unquote_path(path)
-        except ValueError:
+        except ValueError as e:
+            _corrupt_path_count += 1
+            logger.debug("resolve_rename_path: dropping corrupt quoted path: %s (%s)", path[:80], e)
             return ""
     # Brace form FIRST: dir/{old => new}/f or {a => b}.  The ' => ' inside
     # braces is NOT a rename-pair delimiter — it's git's compact diff format.
@@ -327,7 +337,9 @@ def resolve_rename_path(raw: str) -> str:
         try:
             unquoted_left = _git_unquote_path(left)
             unquoted_right = _git_unquote_path(right)
-        except ValueError:
+        except ValueError as e:
+            _corrupt_path_count += 1
+            logger.debug("resolve_rename_path: dropping corrupt rename pair: %s (%s)", path[:80], e)
             return ""  # corrupt token on either side → skip
         # Return only the destination (right) — the caller uses this as the
         # resolved file path.  Re-joining and re-splitting would re-break on
@@ -337,7 +349,9 @@ def resolve_rename_path(raw: str) -> str:
     # No rename delimiter found outside quotes — unquote as a single token.
     try:
         path = _git_unquote_path(path)
-    except ValueError:
+    except ValueError as e:
+        _corrupt_path_count += 1
+        logger.debug("resolve_rename_path: dropping corrupt single-token path: %s (%s)", path[:80], e)
         return ""
     return path.rstrip('\r\n')
 
