@@ -213,6 +213,39 @@ def _git_unquote_path(path: str) -> str:
     return unicodedata.normalize('NFC', bytes(raw_bytes).decode('utf-8', errors='strict'))
 
 
+def _find_rename_delim_outside_quotes(text: str) -> int | None:
+    """Index of the first ``' => '`` that appears OUTSIDE a C-quoted token.
+
+    A literal filename may contain ``' => '`` and be C-quoted by git, e.g.
+    ``'"a => b.py"'``.  Such embedded arrows live INSIDE quotes and are NOT
+    the rename delimiter.  A real rename pair is ``'"old.py" => "new.py"'``
+    where the delimiter sits between the two quoted tokens.  This scanner
+    tracks C-quote state (respecting backslash escapes) so it lands on the
+    delimiter that separates the two sides, or returns None when every
+    ``' => '`` is quoted (a single literal token — handled by the caller).
+
+    Returns the index of the first outside-quote ``' => '``, else None.
+    """
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Skip C escapes inside/outside quotes (\\\\ covers \\\" inside a
+        # quoted token; a lone backslash is treated as an escape too).
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            i += 1
+            continue
+        if not in_quote and text.startswith(" => ", i):
+            return i
+        i += 1
+    return None
+
+
 def resolve_rename_path(raw: str) -> str:
     """``old => new`` (and ``dir/{old => new}/f``) → the NEW path, so a row
     addresses the real file for diff/stage.
@@ -258,27 +291,12 @@ def resolve_rename_path(raw: str) -> str:
             return _git_unquote_path(path)
         except ValueError:
             return ""
-    # Rename pair (possibly with per-side quotes): split on ' => ' first so
-    # each side is unquoted independently (no orphan inner quotes).
-    if " => " in path:
-        left, right = path.split(" => ", 1)
-        try:
-            path = _git_unquote_path(left) + " => " + _git_unquote_path(right)
-        except ValueError:
-            return ""
-    else:
-        try:
-            path = _git_unquote_path(path)
-        except ValueError:
-            return ""
-    # Strip only \r\n, preserve filename spaces
-    path = path.rstrip('\r\n')
-    if " => " not in path:
-        return path
-
-    # Brace form: dir/{old => new}/f or {a => b}
-    head, _, tail = path.partition("{")
-    if tail and "}" in tail:
+    # Brace form FIRST: dir/{old => new}/f or {a => b}.  The ' => ' inside
+    # braces is NOT a rename-pair delimiter — it's git's compact diff format.
+    # Must be checked before the rename-pair shortcut so brace paths aren't
+    # mis-split (t_5c53861b regression guard).
+    if "{" in path and "}" in path:
+        head, _, tail = path.partition("{")
         inner, _, suffix = tail.partition("}")
         if " => " in inner:
             # GAP-A (t_a5825103): use split, NOT rsplit. Git numstat brace-form
@@ -294,8 +312,34 @@ def resolve_rename_path(raw: str) -> str:
             result = result.replace("//", "/")
         return result.rstrip('\r\n')
 
-    # Flat form: everything after the last " => "
-    return path.rsplit(" => ", 1)[1].rstrip('\r\n')
+    # Rename pair (possibly with per-side quotes): split on the ' => '
+    # delimiter that sits OUTSIDE C-quotes.  A quoted rename pair like
+    # '"a => b.py" => "c => d.py"' has the delimiter between the two
+    # quoted tokens; an embedded ' => ' inside a quoted token is part of
+    # the literal filename, NOT a delimiter (t_5c53861b).
+    #
+    # Once the delimiter is found, the destination is the RIGHT side
+    # unquoted — there is no need to re-join and re-split (which would
+    # re-break on arrows embedded in the destination).
+    delim = _find_rename_delim_outside_quotes(path)
+    if delim is not None:
+        left, right = path[:delim], path[delim + 4:]  # len(' => ') == 4
+        try:
+            unquoted_left = _git_unquote_path(left)
+            unquoted_right = _git_unquote_path(right)
+        except ValueError:
+            return ""  # corrupt token on either side → skip
+        # Return only the destination (right) — the caller uses this as the
+        # resolved file path.  Re-joining and re-splitting would re-break on
+        # arrows embedded in the destination (e.g. 'a => b.py').
+        return unquoted_right.rstrip('\r\n')
+
+    # No rename delimiter found outside quotes — unquote as a single token.
+    try:
+        path = _git_unquote_path(path)
+    except ValueError:
+        return ""
+    return path.rstrip('\r\n')
 
 
 def _canonical_numstat_path(path: str) -> str:
